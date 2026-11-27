@@ -1,3 +1,5 @@
+import { roundTo } from '../../utils/money.js';
+
 /** Units on Recipe Details Entry (cboUnit). */
 export const RECIPE_UNITS = ['GM', 'KG', 'ML', 'LT', 'METER', 'PCS'];
 
@@ -51,10 +53,9 @@ export function enteredQtyFromStored(storedQty, unit) {
   return stored;
 }
 
-export function roundMoney(n) {
-  const x = Number(n);
-  if (!Number.isFinite(x)) return 0;
-  return Math.round((x + Number.EPSILON) * 100) / 100;
+/** `dp` = company money decimals (default 2). Non-finite → 0. */
+export function roundMoney(n, dp = 2) {
+  return roundTo(n, dp);
 }
 
 export function formatQty(n) {

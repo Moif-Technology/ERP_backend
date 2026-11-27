@@ -6,6 +6,7 @@ import * as reportRepo from '../repositories/report.repository.js';
 import * as dashboardRepo from '../repositories/backofficeDashboard.repository.js';
 import * as voucherRepo from '../../accounts/repositories/voucher.repository.js';
 import { formatAttendanceTime } from '../../hr/services/attendanceTime.js';
+import { moneyRounder } from '../../utils/money.js';
 
 function num(v, d = 0) {
   const n = Number(v);
@@ -58,8 +59,6 @@ function productFilters(query) {
     product: optText(query.product),
   };
 }
-
-const round2 = (v) => Math.round(num(v) * 100) / 100;
 
 // Default range: first day of current month → today.
 function resolveDates(query) {
@@ -143,6 +142,7 @@ export async function productWiseSales(pool, authStaff, query) {
 
 export async function salesByAgent(pool, authStaff, query) {
   const { companyId, branchId } = resolveScope(authStaff, query);
+  const round = await moneyRounder(pool, companyId);
   const { dateFrom, dateTo } = resolveDates(query);
   const rows = await reportRepo.salesByAgent(pool, companyId, branchId, dateFrom, dateTo);
   return rows.map((r) => ({
@@ -152,7 +152,7 @@ export async function salesByAgent(pool, authStaff, query) {
     sub: num(r.sub),
     disc: num(r.disc),
     net: num(r.net),
-    commission: Math.round(num(r.net) * 0.05 * 100) / 100, // 5% indicative commission
+    commission: round(num(r.net) * 0.05), // 5% indicative commission
   }));
 }
 
@@ -226,6 +226,7 @@ export async function salesSummary(pool, authStaff, query) {
 
 export async function paymentModeWise(pool, authStaff, query) {
   const companyId = Number(authStaff.company_id);
+  const round = await moneyRounder(pool, companyId);
   const { dateFrom, dateTo } = resolveDates(query);
   const rows = await reportRepo.paymentModeLines(pool, companyId, dateFrom, dateTo, {
     branchId: resolveBranchOrAll(authStaff, query),
@@ -240,12 +241,13 @@ export async function paymentModeWise(pool, authStaff, query) {
     station: r.station_name || (r.station_id == null ? 'Back Office' : `Station ${r.station_id}`),
     customer: r.customer,
     payment: r.pay_name || 'CASH',
-    amount: round2(num(r.amount)),
+    amount: round(num(r.amount)),
   }));
 }
 
 export async function salesByPos(pool, authStaff, query) {
   const companyId = Number(authStaff.company_id);
+  const round = await moneyRounder(pool, companyId);
   const { dateFrom, dateTo } = resolveDates(query);
   const rows = await reportRepo.salesByPos(pool, companyId, dateFrom, dateTo, salesFilters(authStaff, query));
   return rows.map((r) => ({
@@ -260,7 +262,7 @@ export async function salesByPos(pool, authStaff, query) {
     netQty: num(r.sale_qty) - num(r.return_qty),
     gross: num(r.gross),
     returns: num(r.returns),
-    net: round2(num(r.gross) - num(r.returns)),
+    net: round(num(r.gross) - num(r.returns)),
     discount: num(r.discount),
     tax: num(r.tax),
     cash: num(r.cash),
@@ -394,13 +396,14 @@ export async function outstandingLPO(pool, authStaff, query) {
 
 /* ───────────── STOCK ───────────── */
 
-// One row per product; byBranch = on-hand qty per branch (matrix columns when
-// branchId=all). In / out / close / value are summed across the branches returned.
+// Live, one row per product; byBranch = on-hand qty per branch. Quantities are summed
+// across the branches returned. Current Stock = Open Stock − Sold + Sales Return, where
+// Open Stock is derived from on-hand so the row always reconciles with real stock.
 export async function stockSummary(pool, authStaff, query) {
   const companyId = Number(authStaff.company_id);
+  const round = await moneyRounder(pool, companyId);
   const branchId = resolveBranchOrAll(authStaff, query);
-  const { dateFrom, dateTo } = resolveDates(query);
-  const rows = await reportRepo.stockSummary(pool, companyId, branchId, dateFrom, dateTo, {
+  const rows = await reportRepo.stockSummary(pool, companyId, branchId, {
     supplierId: optId(query.supplierId),
     ...productFilters(query),
   });
@@ -418,26 +421,134 @@ export async function stockSummary(pool, authStaff, query) {
         subGroup: r.sub_grp || '',
         supplier: r.supplier || '',
         byBranch: {},
-        openQty: 0, inQty: 0, outQty: 0, closeQty: 0, stockValue: 0, costPrice: num(r.cost_price),
+        openQty: 0, shopQty: 0, soldQty: 0, returnQty: 0, closeQty: 0, stockValue: 0, costPrice: num(r.cost_price),
       };
       byProduct.set(id, p);
     }
     const closeQty = num(r.close_qty);
-    const inQty = num(r.in_qty);
-    const outQty = num(r.out_qty);
+    const soldQty = num(r.sold_qty);
+    const returnQty = num(r.return_qty);
     p.byBranch[Number(r.branch_id)] = closeQty;
-    p.inQty += inQty;
-    p.outQty += outQty;
+    if (String(r.location_type).toUpperCase() === 'SHOP') p.shopQty += closeQty;
+    p.soldQty += soldQty;
+    p.returnQty += returnQty;
     p.closeQty += closeQty;
-    p.openQty += closeQty - inQty + outQty;
+    // ponytail: opening + purchases net of transfers/adjustments; split it out if the client wants adjustments shown.
+    p.openQty += closeQty + soldQty - returnQty;
     p.stockValue += num(r.stock_value);
   }
+  const q4 = (n) => Math.round(n * 10000) / 10000;
   return [...byProduct.values()].map((p) => ({
     ...p,
-    stockValue: round2(p.stockValue),
+    openQty: q4(p.openQty),
+    shopQty: q4(p.shopQty),
+    soldQty: q4(p.soldQty),
+    returnQty: q4(p.returnQty),
+    closeQty: q4(p.closeQty),
+    stockValue: round(p.stockValue),
     // Weighted cost across branches when there is stock.
-    costPrice: p.closeQty > 0 ? round2(p.stockValue / p.closeQty) : p.costPrice,
+    costPrice: p.closeQty > 0 ? round(p.stockValue / p.closeQty) : p.costPrice,
   }));
+}
+
+// Shop Reconciliation: On hand = Received − Sold + Sales Return (what the shop
+// should still hold); Counted = what came back to storage; Discrepancy = Counted − On hand.
+// A row is only reconciled once stock came back (or nothing is left to return);
+// until then counted / discrepancy stay null ("pending") so open stock never reads as loss.
+export async function shopReconciliation(pool, authStaff, query) {
+  const { companyId, branchId: shopId } = resolveScope(authStaff, query);
+  const round = await moneyRounder(pool, companyId);
+  const { dateFrom, dateTo } = resolveDates(query);
+  const rows = await reportRepo.shopReconciliation(pool, companyId, shopId, dateFrom, dateTo, {
+    ...productFilters(query),
+    onlyMoved: query.onlyMoved === '1',
+  });
+  const q4 = (n) => Math.round(n * 10000) / 10000;
+  return rows.map((r) => {
+    const receivedQty = num(r.received_qty);
+    const soldQty = num(r.sold_qty);
+    const returnQty = num(r.return_qty);
+    const returnedQty = num(r.returned_qty);
+    const costPrice = num(r.cost_price);
+    const onHandQty = q4(receivedQty - soldQty + returnQty);
+    // A return line (even qty 0 = "counted, none left") closes the count.
+    const reconciled = num(r.returned_lines) > 0 || onHandQty === 0;
+    const discrepancy = reconciled ? q4(returnedQty - onHandQty) : null;
+    return {
+      productId: Number(r.product_id),
+      code: r.code || '',
+      barcode: r.barcode || '',
+      product: r.product || '',
+      group: r.grp || '',
+      subGroup: r.sub_grp || '',
+      costPrice,
+      receivedQty: q4(receivedQty),
+      soldQty: q4(soldQty),
+      returnQty: q4(returnQty),
+      onHandQty,
+      countedQty: reconciled ? q4(returnedQty) : null,
+      discrepancy,
+      discrepancyValue: reconciled ? round(discrepancy * costPrice) : null,
+    };
+  });
+}
+
+// Stock Discrepancy (client sheet): per product, each shop's discrepancy (Shop
+// Reconciliation rules) + the store closing view:
+//   Required = Open − Sold + Return;  Current = Open − Transfer Out + Transfer In
+// Current is the store's stock at period end, so Open is derived from it (absorbs
+// purchases / adjustments). Transfers and sales are summed over all shops, which makes
+// Current − Required equal the sum of the shop discrepancies. A product stays pending
+// (null) while any shop still holds stock it has not returned.
+export async function stockDiscrepancy(pool, authStaff, query) {
+  const companyId = Number(authStaff.company_id);
+  const round = await moneyRounder(pool, companyId);
+  const { dateFrom, dateTo } = resolveDates(query);
+  const rows = await reportRepo.stockDiscrepancy(pool, companyId, dateFrom, dateTo, {
+    ...productFilters(query),
+    supplierId: optId(query.supplierId),
+    onlyMoved: query.onlyMoved === '1',
+  });
+  const q4 = (n) => Math.round(n * 10000) / 10000;
+  return rows.map((r) => {
+    const costPrice = num(r.cost_price);
+    const byShop = {};
+    let out = 0; let inn = 0; let sold = 0; let ret = 0; let shopDisc = 0; let pending = false;
+    for (const s of r.shops || []) {
+      const received = num(s.received);
+      const returned = num(s.returned);
+      const onHand = q4(received - num(s.sold) + num(s.ret));
+      const reconciled = num(s.returnedLines) > 0 || onHand === 0;
+      byShop[s.shopId] = reconciled ? q4(returned - onHand) : null;
+      if (reconciled) shopDisc += returned - onHand; else pending = true;
+      out += received; inn += returned; sold += num(s.sold); ret += num(s.ret);
+    }
+    const currentQty = q4(num(r.store_qty));
+    const openQty = q4(currentQty + out - inn);
+    const requiredQty = q4(openQty - sold + ret);
+    const discrepancy = pending ? null : q4(currentQty - requiredQty);
+    return {
+      productId: Number(r.product_id),
+      code: r.code || '',
+      barcode: r.barcode || '',
+      product: r.product || '',
+      group: r.grp || '',
+      subGroup: r.sub_grp || '',
+      costPrice,
+      byShop,
+      shopDiscrepancy: q4(shopDisc),
+      shopDiscrepancyValue: round(shopDisc * costPrice),
+      openQty,
+      transferOutQty: q4(out),
+      soldQty: q4(sold),
+      returnQty: q4(ret),
+      transferInQty: q4(inn),
+      requiredQty,
+      currentQty,
+      discrepancy,
+      discrepancyValue: pending ? null : round(discrepancy * costPrice),
+    };
+  });
 }
 
 export async function stockLedger(pool, authStaff, query) {
@@ -509,6 +620,7 @@ export async function reorder(pool, authStaff, query) {
 
 export async function inventoryReconciliation(pool, authStaff, query) {
   const companyId = Number(authStaff.company_id);
+  const round = await moneyRounder(pool, companyId);
   const branchId = resolveBranchOrAll(authStaff, query);
   const { dateFrom, dateTo } = resolveDates(query);
   const onlyVariance = query.onlyVariance === '1' || query.onlyVariance === 'true';
@@ -543,21 +655,22 @@ export async function inventoryReconciliation(pool, authStaff, query) {
         systemClose,
         onHand: num(r.on_hand),
         variance,
-        varianceValue: round2(variance * num(r.unit_cost)),
+        varianceValue: round(variance * num(r.unit_cost)),
       };
     }),
     valuation: valuation.map((v) => ({
       branch: v.branch_name || `Branch ${v.branch_id}`,
       stockQty: num(v.stock_qty),
-      stockValue: round2(v.stock_value),
-      glBalance: round2(v.gl_balance),
-      difference: round2(num(v.stock_value) - num(v.gl_balance)),
+      stockValue: round(v.stock_value),
+      glBalance: round(v.gl_balance),
+      difference: round(num(v.stock_value) - num(v.gl_balance)),
     })),
   };
 }
 
 export async function accountsReconciliation(pool, authStaff, query) {
   const companyId = Number(authStaff.company_id);
+  const round = await moneyRounder(pool, companyId);
   const { dateFrom, dateTo } = resolveDates(query);
   const f = { ...salesFilters(authStaff, query), paymentMode: null };
   const [bills, closes] = await Promise.all([
@@ -582,7 +695,7 @@ export async function accountsReconciliation(pool, authStaff, query) {
     }
     const expected = num(r.expected_voucher);
     const posted = num(r.posted_voucher);
-    const diff = round2(expected - posted);
+    const diff = round(expected - posted);
     d.bills += 1;
     d.cash += sign * num(r.cash_amt);
     d.card += sign * num(r.card_amt);
@@ -613,10 +726,10 @@ export async function accountsReconciliation(pool, authStaff, query) {
   }
 
   const counterCloses = closes.map((c) => {
-    const cashGap = round2(num(c.total_cash) - num(c.linked_cash));
-    const cardGap = round2(num(c.total_card) - num(c.linked_card));
-    const creditGap = round2(num(c.total_credit) - num(c.linked_credit));
-    const collectedGap = round2(num(c.collected_cash) - num(c.cash_to_be_collected));
+    const cashGap = round(num(c.total_cash) - num(c.linked_cash));
+    const cardGap = round(num(c.total_card) - num(c.linked_card));
+    const creditGap = round(num(c.total_credit) - num(c.linked_credit));
+    const collectedGap = round(num(c.collected_cash) - num(c.cash_to_be_collected));
     const issues = [];
     if (Math.abs(cashGap) > 0.01) issues.push('Cash total ≠ linked bills');
     if (Math.abs(cardGap) > 0.01) issues.push('Card total ≠ linked bills');
@@ -631,11 +744,11 @@ export async function accountsReconciliation(pool, authStaff, query) {
       billCount: num(c.bill_count),
       linkedBills: num(c.linked_bills),
       recordedCash: num(c.total_cash),
-      linkedCash: round2(c.linked_cash),
+      linkedCash: round(c.linked_cash),
       recordedCard: num(c.total_card),
-      linkedCard: round2(c.linked_card),
+      linkedCard: round(c.linked_card),
       recordedCredit: num(c.total_credit),
-      linkedCredit: round2(c.linked_credit),
+      linkedCredit: round(c.linked_credit),
       expectedCash: num(c.cash_to_be_collected),
       collectedCash: num(c.collected_cash),
       cashDifference: collectedGap,
@@ -647,14 +760,14 @@ export async function accountsReconciliation(pool, authStaff, query) {
     period: { dateFrom, dateTo },
     daily: [...daily.values()].map((d) => ({
       ...d,
-      cash: round2(d.cash),
-      card: round2(d.card),
-      credit: round2(d.credit),
-      other: round2(d.other),
-      net: round2(d.net),
-      expectedVoucher: round2(d.expectedVoucher),
-      postedVoucher: round2(d.postedVoucher),
-      difference: round2(d.expectedVoucher - d.postedVoucher),
+      cash: round(d.cash),
+      card: round(d.card),
+      credit: round(d.credit),
+      other: round(d.other),
+      net: round(d.net),
+      expectedVoucher: round(d.expectedVoucher),
+      postedVoucher: round(d.postedVoucher),
+      difference: round(d.expectedVoucher - d.postedVoucher),
     })),
     mismatches,
     counterCloses,
@@ -664,6 +777,7 @@ export async function accountsReconciliation(pool, authStaff, query) {
 // Dashboard panel: stock per store + today's sales per store / POS.
 export async function liveStoreStatus(pool, authStaff, query) {
   const companyId = Number(authStaff.company_id);
+  const round = await moneyRounder(pool, companyId);
   const day = /^\d{4}-\d{2}-\d{2}$/.test(query.date || '') ? query.date : new Date().toISOString().slice(0, 10);
   const { stock, sales } = await dashboardRepo.getLiveStoreStatus(pool, { companyId, day });
   return {
@@ -674,7 +788,7 @@ export async function liveStoreStatus(pool, authStaff, query) {
       branch: r.branch_name,
       products: num(r.products),
       stockQty: num(r.stock_qty),
-      stockValue: round2(r.stock_value),
+      stockValue: round(r.stock_value),
       lowStock: num(r.low_stock),
       zeroStock: num(r.zero_stock),
     })),
@@ -684,7 +798,10 @@ export async function liveStoreStatus(pool, authStaff, query) {
       stationId: r.station_id == null ? null : Number(r.station_id),
       station: r.station_name,
       bills: num(r.bills),
-      netSales: round2(r.net_sales),
+      salesAmount: round(r.sales_amount),
+      returnBills: num(r.return_bills),
+      returnAmount: round(r.return_amount),
+      netSales: round(r.net_sales),
       lastBillAt: r.last_bill_at,
     })),
   };
@@ -718,6 +835,7 @@ export async function supplierBalance(pool, authStaff, query) {
 
 export async function cashBankMovement(pool, authStaff, query) {
   const { companyId, branchId } = resolveScope(authStaff, query);
+  const round = await moneyRounder(pool, companyId);
   const { dateFrom, dateTo } = resolveDates(query);
   const rows = await reportRepo.cashBankMovement(pool, companyId, branchId, dateFrom, dateTo);
   let running = 0;
@@ -733,7 +851,7 @@ export async function cashBankMovement(pool, authStaff, query) {
       narration: r.narration || '',
       debit,
       credit,
-      balance: Math.round(running * 100) / 100,
+      balance: round(running),
     };
   });
 }

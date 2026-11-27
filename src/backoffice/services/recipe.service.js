@@ -1,4 +1,5 @@
 import { withTransaction } from '../../config/db.js';
+import { getCompanyDecimals } from '../../utils/money.js';
 import { resolveGvTaxRate } from '../repositories/appParameter.repository.js';
 import * as branchRepo from '../../shared/repositories/branch.repository.js';
 import * as repo from '../repositories/recipe.repository.js';
@@ -67,6 +68,7 @@ export async function searchProducts(pool, authStaff, query) {
 
 export async function listRecipes(pool, authStaff, query) {
   const { companyId, branchId } = scope(authStaff);
+  const dp = await getCompanyDecimals(pool, companyId);
   const rows = await repo.listRecipes(pool, companyId, branchId, {
     search: String(query.q ?? query.search ?? '').trim() || null,
     barcode: String(query.barcode ?? '').trim() || null,
@@ -79,13 +81,13 @@ export async function listRecipes(pool, authStaff, query) {
     shortName: row.short_name || '',
     productType: row.product_type || '',
     lineCount: Number(row.line_count) || 0,
-    unitCostTotal: roundMoney(row.unit_cost_total),
+    unitCostTotal: roundMoney(row.unit_cost_total, dp),
     remarks: row.remarks || '',
     modifiedAt: row.modified_at,
   }));
 }
 
-function mapLine(row) {
+function mapLine(row, dp = 2) {
   const unit = String(row.unit_name || 'PCS').toUpperCase();
   const storedQty = Number(row.recipe_qty) || 0;
   const enteredQty = enteredQtyFromStored(storedQty, unit);
@@ -109,7 +111,7 @@ function mapLine(row) {
     storedQty,
     enteredQty,
     qtyDisplay: `${formatQty(enteredQty)}(${unit})`,
-    lineCost: roundMoney(liveCost),
+    lineCost: roundMoney(liveCost, dp),
   };
 }
 
@@ -121,9 +123,10 @@ export async function getRecipe(pool, authStaff, finishedProductId) {
   if (!finished) fail('Finished product not found', 404);
   if (isRawMaterial(finished.product_type)) fail('Finished product cannot be a raw material');
   const rows = await repo.listRecipeLines(pool, companyId, branchId, productId);
-  const lines = rows.map(mapLine);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const lines = rows.map((r) => mapLine(r, dp));
   const remarks = rows.length ? (rows[rows.length - 1].remarks || '') : '';
-  const unitCostTotal = roundMoney(lines.reduce((sum, line) => sum + line.lineCost, 0));
+  const unitCostTotal = roundMoney(lines.reduce((sum, line) => sum + line.lineCost, 0), dp);
   return {
     finishedProductId: productId,
     finishedUniqueId: finished.unique_multi_product_id != null
@@ -159,6 +162,7 @@ export async function saveRecipe(pool, authStaff, finishedProductId, body) {
     if (!finished) fail('Finished product not found', 404);
     if (isRawMaterial(finished.product_type)) fail('Finished product cannot be a raw material');
 
+    const dp = await getCompanyDecimals(client, companyId);
     const prepared = [];
     for (const line of lines) {
       const rawId = Number(line.rawProductId ?? line.rawMaterialId);
@@ -176,7 +180,7 @@ export async function saveRecipe(pool, authStaff, finishedProductId, body) {
         raw,
         storedQty: Number(amounts.storedQty.toFixed(10)),
         unit: amounts.unit,
-        lineCost: roundMoney(lineCost),
+        lineCost: roundMoney(lineCost, dp),
       });
     }
 
@@ -208,9 +212,9 @@ export async function saveRecipe(pool, authStaff, finishedProductId, body) {
       nextId += 1;
     }
 
-    const unitCostTotal = roundMoney(prepared.reduce((sum, line) => sum + line.lineCost, 0));
+    const unitCostTotal = roundMoney(prepared.reduce((sum, line) => sum + line.lineCost, 0), dp);
     const taxRate = Number(await resolveGvTaxRate(client, companyId, branchId)) || 0;
-    const inputTaxAmount = roundMoney(unitCostTotal * (taxRate / 100));
+    const inputTaxAmount = roundMoney(unitCostTotal * (taxRate / 100), dp);
     const updated = await repo.updateFinishedProductCost(client, {
       companyId,
       branchId,

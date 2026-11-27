@@ -6,6 +6,7 @@
  * transfer_id / transfer_detail_id are allocated company-wide so a transfer can
  * be fetched by company + transfer_id alone (same as purchase_id).
  */
+import { STORAGE_DECIMALS } from '../../utils/money.js';
 
 const MASTER_COLS = `
   tm.transfer_id, tm.branch_id, tm.transfer_no, tm.transfer_date,
@@ -200,6 +201,22 @@ export async function getInventoryRow(conn, companyId, branchId, productId, { fo
   return rows[0] || null;
 }
 
+/** Every product with stock on hand at a branch — "return all remaining" prefill. */
+export async function listInventoryAtBranch(conn, companyId, branchId) {
+  const { rows } = await conn.query(
+    `SELECT pi.product_id, pi.qty_on_hand, pi.average_cost, pi.last_purchase_cost, pi.unit_price,
+            pm.product_code, pm.barcode, pm.product_name, pm.unit_name
+     FROM core.product_inventory pi
+     JOIN core.product_master pm
+       ON pm.company_id = pi.company_id AND pm.product_id = pi.product_id
+     WHERE pi.company_id = $1 AND pi.branch_id = $2 AND pi.qty_on_hand > 0
+       AND COALESCE(pm.is_deleted, FALSE) = FALSE
+     ORDER BY pm.product_name ASC`,
+    [companyId, branchId],
+  );
+  return rows;
+}
+
 /**
  * Destination branch may not stock the product yet. Copy the source row's
  * pricing (qty 0) so applyStockMovement has a qty_on_hand to add to.
@@ -247,11 +264,11 @@ export async function updateAverageCostOnReceive(client, companyId, branchId, pr
              ROUND((
                (GREATEST(COALESCE(qty_on_hand, 0), 0) * COALESCE(NULLIF(average_cost, 0), $5))
                + ($4 * $5)
-             ) / (GREATEST(COALESCE(qty_on_hand, 0), 0) + $4), 2)
+             ) / (GREATEST(COALESCE(qty_on_hand, 0), 0) + $4), $6::int)
            ELSE average_cost
          END,
          modified_at = NOW()
      WHERE company_id = $1 AND branch_id = $2 AND product_id = $3`,
-    [companyId, branchId, productId, qty, unitCost],
+    [companyId, branchId, productId, qty, unitCost, STORAGE_DECIMALS],
   );
 }

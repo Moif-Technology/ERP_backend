@@ -3,7 +3,7 @@
  * Read-only queries.
  */
 
-export async function getStaffPerformance(client, { companyId, branchId, fromDate, toDate }) {
+export async function getStaffPerformance(client, { companyId, branchId, fromDate, toDate, dp = 2 }) {
   // ops.sales_master.staff_id / salesman_id is written with TWO conventions:
   // newer POS writes core.staff_master.id (global PK), older rows write the
   // per-company staff_master.staff_id. Match either or the older bills go
@@ -19,7 +19,7 @@ export async function getStaffPerformance(client, { companyId, branchId, fromDat
       COALESCE(SUM(tip.tip_amount), 0) as total_tips,
       CASE
         WHEN COUNT(sl.sales_id) > 0
-        THEN ROUND(COALESCE(SUM(sl.amount), 0) / COUNT(sl.sales_id), 2)
+        THEN ROUND(COALESCE(SUM(sl.amount), 0) / COUNT(sl.sales_id), $5::int)
         ELSE 0
       END as avg_transaction,
       CASE
@@ -57,7 +57,7 @@ export async function getStaffPerformance(client, { companyId, branchId, fromDat
       total_revenue DESC;
   `;
 
-  const result = await client.query(query, [companyId, branchId, fromDate, toDate]);
+  const result = await client.query(query, [companyId, branchId, fromDate, toDate, dp]);
 
   return result.rows.map((row) => ({
     staff_id: row.staff_id,

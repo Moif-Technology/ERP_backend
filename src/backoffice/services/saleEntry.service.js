@@ -29,19 +29,20 @@ function staffIdForStockLog(authStaff) {
 }
 import { computePurchaseAmounts, resolveHeaderDiscountFromBody } from '../lib/purchaseAmounts.js';
 import { ensureCustomerLedgerForId } from './partyLedger.service.js';
+import { getCompanyDecimals, roundTo } from '../../utils/money.js';
 
 function round2(n) {
   return Math.round(Number(n) * 100) / 100;
 }
 
 /** Header discount on line subtotals; tax on discounted taxable amount (same as Purchase). */
-function computeSaleDocumentAmounts(normalized, body) {
-  const baseSub = round2(normalized.reduce((s, L) => s + round2(L.subtotalAmount || 0), 0));
-  const roundOff = round2(num(body.roundOffAdjustment ?? body.roundOff, 0));
-  const { headerDiscAmt, headerDiscPct, headerDisc } = resolveHeaderDiscountFromBody(body, baseSub);
+function computeSaleDocumentAmounts(normalized, body, dp = 2) {
+  const baseSub = roundTo(normalized.reduce((s, L) => s + roundTo(L.subtotalAmount || 0, dp), 0), dp);
+  const roundOff = roundTo(num(body.roundOffAdjustment ?? body.roundOff, 0), dp);
+  const { headerDiscAmt, headerDiscPct, headerDisc } = resolveHeaderDiscountFromBody(body, baseSub, dp);
   const amounts = computePurchaseAmounts(
     normalized.map((L) => ({ subtotalAmount: L.subtotalAmount, vatPct: L.tax1Rate })),
-    { headerDiscAmt, headerDiscPct, roundOff },
+    { headerDiscAmt, headerDiscPct, roundOff, dp },
   );
   return {
     baseSub,
@@ -95,6 +96,8 @@ function parseBranchId(raw) {
 function resolveSaleListPostStatus(row) {
   const salePost = String(row.sale_post_status || '').trim().toUpperCase();
   const voucherPost = String(row.voucher_post_status || '').trim().toUpperCase();
+  // Voided at the till (post_status) or a cancelled hold (record_status): never a sale.
+  if (salePost === 'CANCELLED' || String(row.record_status || '').trim().toUpperCase() === 'CANCELLED') return 'CANCELLED';
   if (salePost === 'POSTED' || voucherPost === 'POSTED') return 'POSTED';
   if (!row.voucher_master_id) return 'NOT POSTED';
   return 'NOT POSTED';
@@ -105,9 +108,11 @@ function mapSaleRowToApi(row) {
     salesId: Number(row.sales_id),
     branchId: Number(row.branch_id),
     counterNo: row.counter_no != null ? String(row.counter_no) : null,
+    stationName: row.station_name ?? null,
     billNo: row.bill_no != null ? String(row.bill_no) : '',
     invoiceNo: row.invoice_no ?? null,
     entrySource: row.entry_source ?? 'ERP',
+    offlineBillNo: row.offline_bill_no ?? null,
     billDate: row.bill_date,
     billTime: row.bill_time,
     paymentMode: row.payment_mode,
@@ -122,13 +127,39 @@ function mapSaleRowToApi(row) {
     roundOffAdjustment: row.round_off_adjustment != null ? String(row.round_off_adjustment) : '0',
     amount: row.amount != null ? String(row.amount) : '0',
     remarks: row.remarks,
+    // Set on a till-cancelled bill, or on a bill that had one item cancelled (last reason only).
+    voidReason: row.void_reason ?? null,
+    voidBy: row.void_by_name ?? null,
+    voidAt: row.void_at ?? null,
     quotationId: row.quotation_id != null ? Number(row.quotation_id) : null,
     deliveryOrderId: row.delivery_order_id != null ? Number(row.delivery_order_id) : null,
     postStatus: resolveSaleListPostStatus(row),
     outstandingBalance: row.outstanding_balance != null ? String(row.outstanding_balance) : '0',
-    counterClose: 'PENDING',
+    // Close no once the bill's counter is closed; 'PENDING' while a POS bill is still open; null for ERP-entered bills.
+    counterClose: row.counter_close_no ?? (row.counter_close_status ? 'PENDING' : null),
+    cardRefNo: row.card_ref_no ?? null,
+    cashAmount: row.cash_amt != null ? String(row.cash_amt) : '0',
+    cardAmount: row.card_amt != null ? String(row.card_amt) : '0',
     transactionType: row.transaction_type || row.payment_mode || null,
   };
+}
+
+/** Strict YYYY-MM-DD (real calendar date) or null; anything else is a 400. */
+export function parseListDate(raw, field) {
+  if (raw == null || String(raw).trim() === '') return null;
+  const s = String(raw).trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  const d = m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])) : null;
+  if (!d || d.getUTCFullYear() !== +m[1] || d.getUTCMonth() !== +m[2] - 1 || d.getUTCDate() !== +m[3]) {
+    const err = new Error(`${field} must be a date (YYYY-MM-DD)`);
+    err.status = 400;
+    throw err;
+  }
+  return s;
+}
+
+function parseFlag(v) {
+  return v === true || ['1', 'true', 'yes'].includes(String(v ?? '').trim().toLowerCase());
 }
 
 export async function getSale(pool, authStaff, salesId, branchId) {
@@ -265,22 +296,68 @@ export async function getSaleLineProductDetails(pool, authStaff, query) {
   };
 }
 
+/** Recent sale lines of one product (product lookup). branchId omitted or 'all' → every branch. */
+export async function listProductSales(pool, authStaff, query) {
+  const companyId = Number(authStaff.company_id);
+  const productId = nullableLong(query?.productId);
+  if (!productId) {
+    const err = new Error('productId is required');
+    err.status = 400;
+    throw err;
+  }
+  const rawBranch = String(query?.branchId ?? '').trim().toLowerCase();
+  const branchId = rawBranch === '' || rawBranch === 'all' ? null : parseBranchId(query.branchId);
+  if (branchId != null && !(await branchRepo.branchBelongsToCompany(pool, companyId, branchId))) {
+    const err = new Error('Invalid branch for this company');
+    err.status = 403;
+    throw err;
+  }
+  const limit = Math.min(Math.max(Number.parseInt(query?.limit, 10) || 20, 1), 100);
+  const rows = await saleEntryRepo.listProductSaleLines(pool, companyId, productId, branchId, limit);
+  return rows.map((r) => ({
+    salesId: Number(r.sales_id),
+    billNo: r.bill_no != null ? String(r.bill_no) : null,
+    billDate: r.bill_date,
+    branchId: Number(r.branch_id),
+    branchName: r.branch_name || null,
+    entrySource: r.entry_source || null,
+    customerName: r.customer_name || null,
+    qty: Number(r.qty) || 0,
+    unitPrice: Number(r.unit_price) || 0,
+    lineTotal: Number(r.line_total) || 0,
+  }));
+}
+
 export async function listSales(pool, authStaff, query) {
   const companyId = Number(authStaff.company_id);
-  let branchId = parseBranchId(query.branchId);
-  if (branchId == null) branchId = parseBranchId(authStaff.branch_id);
-  if (branchId == null) {
+  // branchId=all → every branch of this company (repo filters by company_id). Same as reports'
+  // resolveBranchOrAll; staff are not branch-restricted (/api/staff/branches lists all company branches).
+  const allBranches = String(query.branchId ?? '').trim().toLowerCase() === 'all';
+  let branchId = allBranches ? null : parseBranchId(query.branchId);
+  if (!allBranches && branchId == null) branchId = parseBranchId(authStaff.branch_id);
+  if (!allBranches && branchId == null) {
     const err = new Error('branchId is required');
     err.status = 400;
     throw err;
   }
-  const okBranch = await branchRepo.branchBelongsToCompany(pool, companyId, branchId);
+  const okBranch = allBranches || await branchRepo.branchBelongsToCompany(pool, companyId, branchId);
   if (!okBranch) {
     const err = new Error('Invalid branch for this company');
     err.status = 400;
     throw err;
   }
-  const rows = await saleEntryRepo.listSales(pool, companyId, branchId, query.limit, query.offset);
+  const dateFrom = parseListDate(query.dateFrom, 'dateFrom');
+  const dateTo = parseListDate(query.dateTo, 'dateTo');
+  if (dateFrom && dateTo && dateFrom > dateTo) {
+    const err = new Error('dateFrom must be on or before dateTo');
+    err.status = 400;
+    throw err;
+  }
+  const rows = await saleEntryRepo.listSales(pool, companyId, branchId, query.limit, query.offset, {
+    includeReturns: parseFlag(query.includeReturns),
+    dateFrom,
+    dateTo,
+  });
   return rows.map(mapSaleRowToApi);
 }
 
@@ -296,6 +373,8 @@ async function prepareSaleDocumentInput(pool, body, authStaff, branchId) {
   const quotationIdOpt = nullableLong(body.quotationId);
   const deliveryOrderIdOpt = nullableLong(body.deliveryOrderId);
   const normalized = [];
+  const dp = await getCompanyDecimals(pool, companyId);
+  const round = (v) => roundTo(v, dp);
 
   for (let i = 0; i < lines.length; i += 1) {
     const L = lines[i] || {};
@@ -311,13 +390,13 @@ async function prepareSaleDocumentInput(pool, body, authStaff, branchId) {
       err.status = 400;
       throw err;
     }
-    const unitPrice = round2(num(L.unitPrice, 0));
-    const unitCost = round2(num(L.unitCost, 0));
-    const disc = round2(num(L.discountAmount ?? L.discAmt ?? L.itemDiscount, 0));
-    const subL = round2(num(L.subtotalAmount ?? L.subTotal, qty * unitPrice - disc));
-    const tax1 = round2(num(L.taxAmt ?? L.tax1Amount, 0));
+    const unitPrice = round(num(L.unitPrice, 0));
+    const unitCost = round(num(L.unitCost, 0));
+    const disc = round(num(L.discountAmount ?? L.discAmt ?? L.itemDiscount, 0));
+    const subL = round(num(L.subtotalAmount ?? L.subTotal, qty * unitPrice - disc));
+    const tax1 = round(num(L.taxAmt ?? L.tax1Amount, 0));
     const r1 = round2(num(L.taxPercent ?? L.tax1Rate, subL > 0.0001 ? round2((tax1 / subL) * 100) : 0));
-    const lt = round2(num(L.lineTotal, subL + tax1));
+    const lt = round(num(L.lineTotal, subL + tax1));
     const desc = str(L.shortDescription ?? L.productDescription, 200) || 'Item';
     normalized.push({
       productId, qty, unitPrice, unitCost,
@@ -331,9 +410,9 @@ async function prepareSaleDocumentInput(pool, body, authStaff, branchId) {
     });
   }
 
-  const docAmounts = computeSaleDocumentAmounts(normalized, body);
+  const docAmounts = computeSaleDocumentAmounts(normalized, body, dp);
   const { baseSub, subAfterDisc, headerDisc, sumTax: adjSumTax, roundOff, net: netExpected, effTaxRate } = docAmounts;
-  const netClient = round2(num(body.netAmount, 0));
+  const netClient = round(num(body.netAmount, 0));
   const sumTax = adjSumTax;
 
   if (Math.abs(netExpected - netClient) > 0.05) {
@@ -427,7 +506,7 @@ async function prepareSaleDocumentInput(pool, body, authStaff, branchId) {
     throw err;
   }
 
-  const paid = round2(num(body.paidAmount, netClient));
+  const paid = round(num(body.paidAmount, netClient));
   if (paid < netClient - 0.05) {
     const err = new Error('paidAmount must be >= netAmount');
     err.status = 400;
@@ -441,7 +520,7 @@ async function prepareSaleDocumentInput(pool, body, authStaff, branchId) {
   if (deliveryOrderIdOpt) remarksParts.push(`DO:${deliveryOrderIdOpt}`);
 
   return {
-    companyId, branchId, normalized, quotationIdOpt, deliveryOrderIdOpt,
+    companyId, branchId, dp, normalized, quotationIdOpt, deliveryOrderIdOpt,
     baseSub, subAfterDisc, headerDisc, sumTax, roundOff, netClient, effTaxRate,
     paymentMode, receiptLedgerId, customerId, customerLedgerId, customerHasLedger,
     privilegeWarnings, paid,
@@ -450,7 +529,7 @@ async function prepareSaleDocumentInput(pool, body, authStaff, branchId) {
     cashAmount: paymentMode === 'CASH' ? paid : 0,
     creditAmount: paymentMode === 'CREDIT' ? netClient : 0,
     creditCardAmount: paymentMode === 'CREDITCARD' ? paid : 0,
-    balancePaid: round2(Math.max(0, paid - netClient)),
+    balancePaid: round(Math.max(0, paid - netClient)),
     creditCardNo: paymentMode === 'CREDITCARD' ? str(body.creditCardNo ?? body.billing?.creditCardNo, 50) : null,
   };
 }
@@ -633,6 +712,8 @@ export async function createSale(pool, body, authStaff, { salesChannel = 'ERP' }
 
   const quotationIdOpt = nullableLong(body.quotationId);
   const deliveryOrderIdOpt = nullableLong(body.deliveryOrderId);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const round = (v) => roundTo(v, dp);
 
   let sumLineTotal = 0;
   let sumSub = 0;
@@ -652,13 +733,13 @@ export async function createSale(pool, body, authStaff, { salesChannel = 'ERP' }
       err.status = 400;
       throw err;
     }
-    const unitPrice = round2(num(L.unitPrice, 0));
-    const unitCost = round2(num(L.unitCost, 0));
-    const disc = round2(num(L.discountAmount ?? L.discAmt ?? L.itemDiscount, 0));
-    const subL = round2(num(L.subtotalAmount ?? L.subTotal, qty * unitPrice - disc));
-    const tax1 = round2(num(L.taxAmt ?? L.tax1Amount, 0));
+    const unitPrice = round(num(L.unitPrice, 0));
+    const unitCost = round(num(L.unitCost, 0));
+    const disc = round(num(L.discountAmount ?? L.discAmt ?? L.itemDiscount, 0));
+    const subL = round(num(L.subtotalAmount ?? L.subTotal, qty * unitPrice - disc));
+    const tax1 = round(num(L.taxAmt ?? L.tax1Amount, 0));
     const r1 = round2(num(L.taxPercent ?? L.tax1Rate, subL > 0.0001 ? round2((tax1 / subL) * 100) : 0));
-    const lt = round2(num(L.lineTotal, subL + tax1));
+    const lt = round(num(L.lineTotal, subL + tax1));
 
     sumLineTotal += lt;
     sumSub += subL;
@@ -686,10 +767,10 @@ export async function createSale(pool, body, authStaff, { salesChannel = 'ERP' }
     });
   }
 
-  sumLineTotal = round2(sumLineTotal);
-  sumSub = round2(sumSub);
+  sumLineTotal = round(sumLineTotal);
+  sumSub = round(sumSub);
 
-  const docAmounts = computeSaleDocumentAmounts(normalized, body);
+  const docAmounts = computeSaleDocumentAmounts(normalized, body, dp);
   const {
     baseSub,
     subAfterDisc,
@@ -699,7 +780,7 @@ export async function createSale(pool, body, authStaff, { salesChannel = 'ERP' }
     net: netExpected,
     effTaxRate,
   } = docAmounts;
-  const netClient = round2(num(body.netAmount, 0));
+  const netClient = round(num(body.netAmount, 0));
   const sumTax = adjSumTax;
 
   if (Math.abs(netExpected - netClient) > 0.05) {
@@ -823,7 +904,7 @@ export async function createSale(pool, body, authStaff, { salesChannel = 'ERP' }
     throw err;
   }
 
-  let paid = round2(num(body.paidAmount, netClient));
+  let paid = round(num(body.paidAmount, netClient));
   if (paid < netClient - 0.05) {
     const err = new Error('paidAmount must be >= netAmount');
     err.status = 400;
@@ -835,7 +916,7 @@ export async function createSale(pool, body, authStaff, { salesChannel = 'ERP' }
   const cashAmount = paymentMode === 'CASH' ? paid : 0;
   const creditAmount = paymentMode === 'CREDIT' ? netClient : 0;
   const creditCardAmount = paymentMode === 'CREDITCARD' ? paid : 0;
-  const balancePaid = round2(Math.max(0, paid - netClient));
+  const balancePaid = round(Math.max(0, paid - netClient));
 
   const auditBy = auditStaffId(authStaff);
   const staffPk = nullableLong(authStaff.staff_id) ?? nullableLong(authStaff.id);
@@ -1270,7 +1351,7 @@ export async function createSale(pool, body, authStaff, { salesChannel = 'ERP' }
       salesVoucherId: salesVoucherId ? String(salesVoucherId) : null,
       salesPosted: false,
       receiptPosted: false,
-      outstandingBalance: round2(outstandingBalance).toFixed(2),
+      outstandingBalance: round(outstandingBalance).toFixed(dp),
       privilegeWarnings: privilegeWarnings.length > 0 ? privilegeWarnings : undefined,
       message: 'Sale saved.',
     };
@@ -1442,7 +1523,7 @@ export async function updateSale(pool, body, authStaff, salesIdParam) {
       salesVoucherId: salesVoucherId ? String(salesVoucherId) : null,
       salesPosted: false,
       receiptPosted: false,
-      outstandingBalance: round2(prep.netClient).toFixed(2),
+      outstandingBalance: roundTo(prep.netClient, prep.dp).toFixed(prep.dp),
       updated: true,
       message: 'Sale updated.',
     };
@@ -1520,15 +1601,15 @@ async function findSaleVouchers(db, companyId, branchId, salesId) {
   return { salesVoucherTypeId, receiptVoucherTypeId, salesVoucher, receiptVoucher };
 }
 
-function saleOutstandingFromVouchers(mappedSales, mappedReceipt, fallbackNet) {
+function saleOutstandingFromVouchers(mappedSales, mappedReceipt, fallbackNet, dp = 2) {
   if (mappedReceipt?.postStatus === 'POSTED') return 0;
   if (mappedSales?.lines?.length) {
     const os = mappedSales.lines
       .filter((l) => l.debitAmount > 0)
       .reduce((s, l) => s + num(l.outstandingBalance, 0), 0);
-    if (os > 0) return round2(os);
+    if (os > 0) return roundTo(os, dp);
   }
-  return round2(num(fallbackNet, 0));
+  return roundTo(num(fallbackNet, 0), dp);
 }
 
 async function normalizeSaleBodyForAccounts(pool, companyId, branchId, body) {
@@ -1538,6 +1619,8 @@ async function normalizeSaleBodyForAccounts(pool, companyId, branchId, body) {
     err.status = 400;
     throw err;
   }
+  const dp = await getCompanyDecimals(pool, companyId);
+  const round = (v) => roundTo(v, dp);
 
   let sumLineTotal = 0;
   let sumSub = 0;
@@ -1557,12 +1640,12 @@ async function normalizeSaleBodyForAccounts(pool, companyId, branchId, body) {
       err.status = 400;
       throw err;
     }
-    const unitPrice = round2(num(L.unitPrice, 0));
-    const disc = round2(num(L.discountAmount ?? L.discAmt, 0));
-    const subL = round2(num(L.subtotalAmount ?? L.subTotal, qty * unitPrice - disc));
-    const tax1 = round2(num(L.taxAmt ?? L.tax1Amount, 0));
+    const unitPrice = round(num(L.unitPrice, 0));
+    const disc = round(num(L.discountAmount ?? L.discAmt, 0));
+    const subL = round(num(L.subtotalAmount ?? L.subTotal, qty * unitPrice - disc));
+    const tax1 = round(num(L.taxAmt ?? L.tax1Amount, 0));
     const r1 = round2(num(L.taxPercent ?? L.tax1Rate, subL > 0.0001 ? round2((tax1 / subL) * 100) : 0));
-    const lt = round2(num(L.lineTotal, subL + tax1));
+    const lt = round(num(L.lineTotal, subL + tax1));
     sumLineTotal += lt;
     sumSub += subL;
     normalized.push({
@@ -1570,8 +1653,8 @@ async function normalizeSaleBodyForAccounts(pool, companyId, branchId, body) {
     });
   }
 
-  sumLineTotal = round2(sumLineTotal);
-  sumSub = round2(sumSub);
+  sumLineTotal = round(sumLineTotal);
+  sumSub = round(sumSub);
 
   const {
     baseSub,
@@ -1580,7 +1663,7 @@ async function normalizeSaleBodyForAccounts(pool, companyId, branchId, body) {
     sumTax: adjSumTax,
     roundOff,
     net: netClient,
-  } = computeSaleDocumentAmounts(normalized, body);
+  } = computeSaleDocumentAmounts(normalized, body, dp);
 
   const paymentModeRaw = str(body.paymentMode, 50) || 'CASH';
   const paymentMode = paymentModeRaw.toUpperCase().includes('CREDIT')
@@ -1600,9 +1683,10 @@ async function normalizeSaleBodyForAccounts(pool, companyId, branchId, body) {
     : null;
   const customerHasLedger = customerLedgerId != null;
 
-  const paid = round2(num(body.paidAmount, netClient));
+  const paid = round(num(body.paidAmount, netClient));
 
   return {
+    dp,
     normalized,
     baseSub,
     sumSub: subAfterDisc,
@@ -1636,8 +1720,8 @@ function resolveSaleExemptCrLedger(salesCrTaxableId, salesCrExemptId, warnings) 
   return salesCrTaxableId;
 }
 
-function resolveSaleCustomerDebit(netClient, amtTaxable, amtExempt, sumTax, headerDisc, roundOff, warnings) {
-  const computed = round2(amtTaxable + amtExempt + sumTax - headerDisc + roundOff);
+function resolveSaleCustomerDebit(netClient, amtTaxable, amtExempt, sumTax, headerDisc, roundOff, warnings, dp = 2) {
+  const computed = roundTo(amtTaxable + amtExempt + sumTax - headerDisc + roundOff, dp);
   if (Math.abs(netClient - computed) > 0.05) {
     warnings.push(
       `Net amount ${netClient.toFixed(2)} differs from line totals ${computed.toFixed(2)} — customer debit uses ${computed.toFixed(2)}.`,
@@ -1662,6 +1746,7 @@ async function resolveSaleVoucherLinePlan(client, companyId, branchId, {
 }) {
   const warnings = [];
   await accountsParameterRepo.ensureBranchIntegrationDefaults(client, companyId, branchId);
+  const dp = await getCompanyDecimals(client, companyId);
 
   let customerLedgerId = customerLedgerIdIn ?? null;
   if (customerId != null && !customerLedgerId) {
@@ -1669,7 +1754,7 @@ async function resolveSaleVoucherLinePlan(client, companyId, branchId, {
   }
   const customerHasLedger = customerHasLedgerIn ?? customerLedgerId != null;
 
-  const { taxable: amtTaxable, exempt: amtExempt } = splitTaxableSubtotals(normalized);
+  const { taxable: amtTaxable, exempt: amtExempt } = splitTaxableSubtotals(normalized, dp);
   const salesCrTaxableId = (await resolveBoSalesCrLedger(client, companyId, branchId, paymentMode))
     || receiptLedgerId;
   const salesCrExemptId = amtExempt > 0
@@ -1704,9 +1789,9 @@ async function resolveSaleVoucherLinePlan(client, companyId, branchId, {
     if (!accountId || amount <= 0) return;
     lines.push({
       accountId,
-      debitAmount: round2(amount),
+      debitAmount: roundTo(amount, dp),
       creditAmount: 0,
-      outstandingBalance: round2(outstanding),
+      outstandingBalance: roundTo(outstanding, dp),
       narration,
     });
   };
@@ -1715,14 +1800,14 @@ async function resolveSaleVoucherLinePlan(client, companyId, branchId, {
     lines.push({
       accountId,
       debitAmount: 0,
-      creditAmount: round2(amount),
+      creditAmount: roundTo(amount, dp),
       outstandingBalance: 0,
       narration,
     });
   };
 
   const customerDebit = resolveSaleCustomerDebit(
-    netClient, amtTaxable, amtExempt, sumTax, headerDisc, roundOff, warnings,
+    netClient, amtTaxable, amtExempt, sumTax, headerDisc, roundOff, warnings, dp,
   );
 
   if (customerId != null && customerHasLedger && customerLedgerId) {
@@ -1744,7 +1829,7 @@ async function resolveSaleVoucherLinePlan(client, companyId, branchId, {
     if (exId) pushCr(exId, amtExempt, `SVT exempt (0%): ${billNo}`);
   }
   if (amtTaxable === 0 && amtExempt === 0) {
-    pushCr(salesCrTaxableId, round2(netClient - sumTax), `SVT: ${billNo}`);
+    pushCr(salesCrTaxableId, roundTo(netClient - sumTax, dp), `SVT: ${billNo}`);
   }
 
   if (headerDisc > 0 && discountLedgerId) {
@@ -1858,8 +1943,8 @@ async function buildSaleAccountsPreview(pool, companyId, branchId, body, billNo 
   return {
     preview: billNo === 'Preview',
     billNo,
-    invoiceAmount: norm.netClient.toFixed(2),
-    outstandingBalance: round2(outstandingBalance).toFixed(2),
+    invoiceAmount: norm.netClient.toFixed(norm.dp),
+    outstandingBalance: roundTo(outstandingBalance, norm.dp).toFixed(norm.dp),
     paymentMode: norm.paymentMode,
     salesPosted: false,
     receiptPosted: false,
@@ -1922,7 +2007,8 @@ export async function getSaleAccounts(pool, authStaff, salesIdParam, query) {
   const mappedSales = salesVoucher ? mapVoucherToApi(salesVoucher) : null;
   const mappedReceipt = receiptVoucher ? mapVoucherToApi(receiptVoucher) : null;
   const netAmount = num(master.amount, 0);
-  const outstandingBalance = saleOutstandingFromVouchers(mappedSales, mappedReceipt, netAmount);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const outstandingBalance = saleOutstandingFromVouchers(mappedSales, mappedReceipt, netAmount, dp);
 
   return {
     salesId,
@@ -1930,7 +2016,7 @@ export async function getSaleAccounts(pool, authStaff, salesIdParam, query) {
     billNo: master.bill_no != null ? String(master.bill_no) : '',
     invoiceAmount: master.amount != null ? String(master.amount) : '0',
     paymentMode: master.payment_mode ?? null,
-    outstandingBalance: outstandingBalance.toFixed(2),
+    outstandingBalance: outstandingBalance.toFixed(dp),
     receiptPosted: mappedReceipt != null && mappedReceipt.postStatus === 'POSTED',
     salesPosted: mappedSales != null && mappedSales.postStatus === 'POSTED',
     salesVoucher: mappedSales,
@@ -2052,7 +2138,8 @@ export async function postSale(pool, authStaff, salesIdParam, body, query) {
     const mappedSales = mapVoucherToApi(refreshed.salesVoucher);
     const mappedReceipt = mapVoucherToApi(refreshed.receiptVoucher);
     const netAmount = num(master.amount, 0);
-    const outstandingBalance = saleOutstandingFromVouchers(mappedSales, mappedReceipt, netAmount);
+    const dp = await getCompanyDecimals(client, companyId);
+    const outstandingBalance = saleOutstandingFromVouchers(mappedSales, mappedReceipt, netAmount, dp);
 
     return {
       salesId,
@@ -2060,7 +2147,7 @@ export async function postSale(pool, authStaff, salesIdParam, body, query) {
       billNo: String(master.bill_no || ''),
       salesPosted: true,
       receiptPosted: mappedReceipt?.postStatus === 'POSTED',
-      outstandingBalance: outstandingBalance.toFixed(2),
+      outstandingBalance: outstandingBalance.toFixed(dp),
       voucherMasterId,
       receiptVoucherMasterId: mappedReceipt?.voucherMasterId ?? null,
       message: mappedReceipt?.postStatus === 'POSTED'
@@ -2121,7 +2208,8 @@ export async function unpostSale(pool, authStaff, salesIdParam, query) {
     const refreshed = await findSaleVouchers(client, companyId, branchId, salesId);
     const mappedSales = mapVoucherToApi(refreshed.salesVoucher);
     const mappedReceipt = mapVoucherToApi(refreshed.receiptVoucher);
-    const outstandingBalance = saleOutstandingFromVouchers(mappedSales, mappedReceipt, netAmount);
+    const dp = await getCompanyDecimals(client, companyId);
+    const outstandingBalance = saleOutstandingFromVouchers(mappedSales, mappedReceipt, netAmount, dp);
 
     return {
       salesId,
@@ -2129,7 +2217,7 @@ export async function unpostSale(pool, authStaff, salesIdParam, query) {
       billNo,
       salesPosted: false,
       receiptPosted: false,
-      outstandingBalance: outstandingBalance.toFixed(2),
+      outstandingBalance: outstandingBalance.toFixed(dp),
       voucherMasterId,
       unposted: true,
     };

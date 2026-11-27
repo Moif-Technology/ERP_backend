@@ -1,0 +1,21 @@
+{
+  "windows": {
+    "latestVersion": "0.1.8",
+    "minSupportedVersion": "0.1.0",
+    "isRequired": false,
+    "releaseNotes": "- Opening float: asked at the start of a shift (first login, and after a Z close)\n- Control Panel > Bill: Bill copies (each settled bill prints that many copies)\n- Item / Product entry: Item Code Auto or Manual (Auto gives the next number)",
+    "file": "Deyno-Pro-Setup-0.1.8.exe"
+  },
+  "android": {
+    "latestVersion": "0.1.2",
+    "minSupportedVersion": "0.1.0",
+    "isRequired": false,
+    "releaseNotes": "- Full screen button now works on Android (hides status and navigation bars)\n- Keyboard no longer pops up after adding an item (tap the search box to type)\n- Control Panel > KOT: Table popup (floor map) setting",
+    "file": "deyno-pro-0.1.2.apk"
+  },
+  "web": {
+    "latestVersion": "0.1.0",
+    "isRequired": false,
+    "releaseNotes": "- First release"
+  }
+}

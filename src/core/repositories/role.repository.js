@@ -289,6 +289,8 @@ async function seedCashierPermissions(db, companyId) {
   await seedPermissionList(db, companyId, DEFAULT_ROLE_IDS.cashier, [
     'pos.billing.view',
     'pos.billing.create',
+    'pos.order_list.view',
+    'pos.order_list.create',
     'pos.kot.view',
     'pos.kot.create',
     'pos.settlement.view',
@@ -356,11 +358,14 @@ async function seedCounterPosCashierPermissions(db, companyId) {
   await seedPermissionList(db, companyId, DEFAULT_ROLE_IDS.counterPosCashier, [
     'pos.billing.view',
     'pos.billing.create',
+    'pos.order_list.view',
+    'pos.order_list.create',
     'pos.settlement.view',
     'pos.settlement.create',
     'pos.product_search.view',
     'pos.customer_selection.view',
     'pos.discount.view',
+    'pos.counter_reports.view', // receipt print/reprint fetches /sales/viewer/:id
   ]);
 }
 

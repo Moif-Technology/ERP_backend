@@ -4,6 +4,7 @@ import * as kotRepo from '../repositories/kot.repository.js';
 import * as stockRepo from '../../../shared/repositories/stock.repository.js';
 import * as recipeConsumptionRepo from '../repositories/recipeConsumption.repository.js';
 import { auditStaffId } from '../lib/staffAudit.js';
+import { getCompanyDecimals, moneyRounder, roundTo } from '../../../utils/money.js';
 import * as counterSalesService from '../../counter-pos/services/sales.service.js';
 
 function num(v, d = 0) {
@@ -368,10 +369,6 @@ async function applyRestaurantSaleStockOut(client, {
   return moved;
 }
 
-function round2(v) {
-  return Math.round(num(v, 0) * 100) / 100;
-}
-
 /** SettlementScreen.vb PaymentMode. CARD is the till name for CREDITCARD.
  *  Anything else is an Other Payment (btnOtherPayments_Click) and keeps its name. */
 function normalizePayMode(raw) {
@@ -388,12 +385,12 @@ function normalizePayMode(raw) {
 }
 
 /** Cash() in SettlementScreen.vb — one bucket per mode, or the split rows. */
-function tendersFromBody(body, paymentMode, net, paid) {
+function tendersFromBody(body, paymentMode, net, paid, round) {
   const raw = body.splits ?? body.Splits;
   const rows = (Array.isArray(raw) ? raw : [])
     .map((s) => {
       const payMode = normalizePayMode(s.payMode ?? s.PayMode ?? s.paymentMode);
-      const amount = round2(num(s.amount ?? s.BillAmount ?? s.billAmount, 0));
+      const amount = round(num(s.amount ?? s.BillAmount ?? s.billAmount, 0));
       const ref = str(
         s.refNo ?? s.RefNo ?? (payMode === 'ONLINE' ? body.paymentRefNo ?? body.onlineSource : null),
         100,
@@ -409,7 +406,7 @@ function tendersFromBody(body, paymentMode, net, paid) {
     })
     .filter((s) => s.amount > 0.0001);
 
-  const tip = round2(num(body.tipAmount ?? body.TipAmount, 0));
+  const tip = round(num(body.tipAmount ?? body.TipAmount, 0));
   if (rows.length) {
     const tipOn = rows.find((r) => r.payMode === 'CREDITCARD') ?? rows[0];
     if (tip > 0) tipOn.tip = tip;
@@ -425,14 +422,14 @@ function tendersFromBody(body, paymentMode, net, paid) {
   const typeId = num(body.creditCardTypeId ?? body.CreditCardTypeID, 0);
   return [{
     payMode: paymentMode,
-    amount: round2(single),
+    amount: round(single),
     ref,
     tip,
     creditCardTypeId: paymentMode === 'CREDITCARD' && typeId > 0 ? typeId : null,
   }];
 }
 
-function tenderBuckets(paymentMode, tenders, net, paid) {
+function tenderBuckets(paymentMode, tenders, net, paid, round) {
   let cash = 0;
   let credit = 0;
   let card = 0;
@@ -446,9 +443,9 @@ function tenderBuckets(paymentMode, tenders, net, paid) {
   else if (paymentMode === 'CREDITCARD') card = paid;
   else if (paymentMode === 'CASH') cash = paid;
   return {
-    cashAmount: round2(cash),
-    creditAmount: round2(credit),
-    creditCardAmount: round2(card),
+    cashAmount: round(cash),
+    creditAmount: round(credit),
+    creditCardAmount: round(card),
   };
 }
 
@@ -475,7 +472,7 @@ function splitSaleReturnItems(items) {
   return { saleItems, returnItems };
 }
 
-function headerFromItems(items, paidFallback) {
+function headerFromItems(items, paidFallback, round) {
   let sub = 0;
   let disc = 0;
   let tax = 0;
@@ -496,14 +493,14 @@ function headerFromItems(items, paidFallback) {
   }
   const paid = paidFallback != null ? absN(paidFallback) : net;
   return {
-    subTotal: round2(sub),
-    discountAmount: round2(disc),
-    taxableAmount: round2(sub),
-    tax1: round2(tax),
+    subTotal: round(sub),
+    discountAmount: round(disc),
+    taxableAmount: round(sub),
+    tax1: round(tax),
     tax2: 0,
     tax3: 0,
-    net: round2(net),
-    paid: round2(paid),
+    net: round(net),
+    paid: round(paid),
   };
 }
 
@@ -518,6 +515,32 @@ async function markSalesReturn(client, companyId, salesId) {
   } catch (err) {
     if (err.code !== '42703') throw err;
   }
+}
+
+/* ── Offline till sync: client_uuid idempotency (columns from migration 138) ── */
+
+let offlineColsReady = false;
+let offlineColsCheckedAt = 0;
+/** True once ops.sales_master has client_uuid/offline_bill_no; re-checked every 5 min until it does. */
+async function hasOfflineSyncColumns(pool) {
+  if (offlineColsReady) return true;
+  if (Date.now() - offlineColsCheckedAt < 300000) return false;
+  offlineColsCheckedAt = Date.now();
+  const { rows } = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM information_schema.columns
+      WHERE table_schema = 'ops' AND table_name = 'sales_master'
+        AND column_name IN ('client_uuid', 'offline_bill_no')`
+  );
+  offlineColsReady = rows[0].n === 2;
+  return offlineColsReady;
+}
+
+/** clientUuid / offlineBillNo from the till; null when absent or malformed. */
+function readOfflineMeta(body) {
+  const clientUuid = String(body.clientUuid ?? '').trim();
+  if (!/^[A-Za-z0-9-]{8,64}$/.test(clientUuid)) return null;
+  const offlineBillNo = String(body.offlineBillNo ?? '').trim().slice(0, 40) || null;
+  return { clientUuid, offlineBillNo };
 }
 
 async function persistRestaurantBill(client, ctx) {
@@ -783,16 +806,39 @@ export async function settleSale(pool, body, authStaff) {
     err.status = 400;
     throw err;
   }
-  const tenders = tendersFromBody(body, paymentMode, netAbs, paidAbs);
-  const buckets = tenderBuckets(paymentMode, tenders, netAbs, paidAbs);
+  const round = await moneyRounder(pool, companyId);
+  const tenders = tendersFromBody(body, paymentMode, netAbs, paidAbs, round);
+  const buckets = tenderBuckets(paymentMode, tenders, netAbs, paidAbs, round);
 
   const auditBy = auditStaffId(authStaff);
   const staffPk = nullableLong(authStaff.staff_id) ?? nullableLong(authStaff.id);
+  const offline = readOfflineMeta(body);
+  const trackOffline = offline != null && (await hasOfflineSyncColumns(pool));
 
   return withTransaction(async (client) => {
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text))', [
       `ops.sales_settle:${companyId}`,
     ]);
+
+    // Same bill uploaded again (lost response / offline sync): return it. Runs before the
+    // KOT status check, which would otherwise answer 409 "already settled".
+    if (trackOffline) {
+      const { rows: dup } = await client.query(
+        `SELECT sales_id, bill_no, paid_amount, amount FROM ops.sales_master
+          WHERE company_id = $1 AND client_uuid = $2 LIMIT 1`,
+        [companyId, offline.clientUuid]
+      );
+      if (dup.length) {
+        return {
+          ok: true,
+          duplicate: true,
+          salesId: String(dup[0].sales_id),
+          billNo: String(dup[0].bill_no),
+          balancePaid: String(Math.max(0, num(dup[0].paid_amount) - num(dup[0].amount))),
+          message: 'Settlement already saved.',
+        };
+      }
+    }
 
     const kot = await kotRepo.findKotMasterSettlement(client, companyId, kotMasterId);
     if (!kot) {
@@ -875,13 +921,13 @@ export async function settleSale(pool, body, authStaff) {
       saleOut = await persistRestaurantBill(client, {
         ...shared,
         items: saleItems,
-        header: headerFromItems(saleItems),
+        header: headerFromItems(saleItems, null, round),
         isReturn: false,
       });
       returnOut = await persistRestaurantBill(client, {
         ...shared,
         items: returnItems,
-        header: headerFromItems(returnItems),
+        header: headerFromItems(returnItems, null, round),
         isReturn: true,
       });
     } else if (returnItems.length || isReturnOnly) {
@@ -902,6 +948,13 @@ export async function settleSale(pool, body, authStaff) {
 
     const primary = saleOut || returnOut;
     await kotRepo.updateKotMasterSettled(client, companyId, kotMasterId, primary.salesId, auditBy);
+    if (trackOffline) {
+      await client.query(
+        `UPDATE ops.sales_master SET client_uuid = $3, offline_bill_no = $4
+          WHERE company_id = $1 AND sales_id = $2`,
+        [companyId, primary.salesId, offline.clientUuid, offline.offlineBillNo]
+      );
+    }
 
     console.log('[pos settlement] saved', {
       companyId,
@@ -950,17 +1003,18 @@ export async function listDeliveryBoyOrders(pool, authStaff, query = {}) {
   }
   if (stationId < 1) return { ok: true, data: [], total: 0 };
   const rows = await kotRepo.listOpenKotsForDeliveryBoy(pool, companyId, stationId, deliveryBoyId);
+  const round = await moneyRounder(pool, companyId);
   const data = rows.map((r) => ({
     kotMasterId: Number(r.kot_master_id),
     kotId: Number(r.kot_master_id),
     kotNo: `${r.kot_prefix ?? ''}${r.kot_number ?? ''}`,
     customerName: r.customer_name ?? '',
-    amount: round2(num(r.amount, 0)),
+    amount: round(num(r.amount, 0)),
   }));
   return {
     ok: true,
     data,
-    total: round2(data.reduce((n, r) => n + r.amount, 0)),
+    total: round(data.reduce((n, r) => n + r.amount, 0)),
   };
 }
 
@@ -978,6 +1032,7 @@ export async function settleDeliveryBoyNight(pool, authStaff, body = {}) {
   const companyId = Number(authStaff.company_id);
   const stationId = num(body.stationId ?? authStaff.station_id, 0);
   const counterNo = num(body.counterNo, 1);
+  const dp = await getCompanyDecimals(pool, companyId);
   const settled = [];
   const failed = [];
   let total = 0;
@@ -989,7 +1044,7 @@ export async function settleDeliveryBoyNight(pool, authStaff, body = {}) {
       const lines = await kotRepo.listKotDetailRows(pool, companyId, kotId);
       if (!lines.length) throw Object.assign(new Error('KOT has no items'), { status: 400 });
       const head = lines[0];
-      const net = round2(num(head.amount, 0));
+      const net = roundTo(num(head.amount, 0), dp);
       const out = await settleSale(pool, {
         kotId,
         stationId: stationId || num(head.station_id, 0),
@@ -1022,10 +1077,10 @@ export async function settleDeliveryBoyNight(pool, authStaff, body = {}) {
       failed.push({ kotMasterId: kotId, message: err.message || 'Could not settle' });
     }
   }
-  const settledTotal = round2(total);
+  const settledTotal = roundTo(total, dp);
   const message = failed.length
     ? `Settled ${settled.length} of ${orders.length}`
-    : `Settled ${settledTotal.toFixed(2)}`;
+    : `Settled ${settledTotal.toFixed(dp)}`;
   return { ok: failed.length === 0, message, settled, failed, total: settledTotal };
 }
 

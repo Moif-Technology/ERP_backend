@@ -29,6 +29,7 @@
  * (DR customer / CR sales) so party ledger OS matches Counter-pos.
  */
 import { withTransaction } from '../../../config/db.js';
+import { getCompanyDecimals, roundTo } from '../../../utils/money.js';
 import * as salesRepo from '../repositories/sales.repository.js';
 import * as voucherRepo from '../../../accounts/repositories/voucher.repository.js';
 import * as accountsParamRepo from '../../../accounts/repositories/accountsParameter.repository.js';
@@ -163,7 +164,8 @@ function normalizeReturnPayload(body, items) {
   };
 }
 
-function buildPaymentSplits(body, paymentMode, netAmount) {
+function buildPaymentSplits(body, paymentMode, netAmount, dp = 3) {
+  const roundMoney = (v) => roundTo(num(v, 0), dp);
   const mode = normalizeBillPaymentMode(paymentMode || PM.CASH);
   const net = roundMoney(netAmount);
 
@@ -196,7 +198,8 @@ function buildPaymentSplits(body, paymentMode, netAmount) {
   return norm;
 }
 
-function readTotals(body, paymentMode, splits = []) {
+function readTotals(body, paymentMode, splits = [], dp = 3) {
+  const roundMoney = (v) => roundTo(num(v, 0), dp);
   const mode = normalizeBillPaymentMode(paymentMode);
   const net = roundMoney(body.netAmount);
   if (net <= 0) throw badRequest('netAmount must be greater than 0', 'BAD_NET');
@@ -317,15 +320,16 @@ function resolveLine(item, ctx) {
     unitPrice,
     unitCost: num(item.unitCost ?? item.UnitCost, 0),
     packQty: num(item.packQty ?? item.PackQty, 1) || 1,
-    discountAmount: discount,
-    subtotalAmount: subTotal,
-    tax1Amount: tax1,
-    tax2Amount: tax2,
-    tax3Amount: tax3,
+    // Company Profile decimals: ops.sales_child was numeric(p,2) and rounded these on insert.
+    discountAmount: roundTo(discount, ctx.dp ?? 3),
+    subtotalAmount: roundTo(subTotal, ctx.dp ?? 3),
+    tax1Amount: roundTo(tax1, ctx.dp ?? 3),
+    tax2Amount: roundTo(tax2, ctx.dp ?? 3),
+    tax3Amount: roundTo(tax3, ctx.dp ?? 3),
     tax1Rate: num(item.tax1RateC ?? item.Tax1RateC ?? item.taxPerc ?? item.TaxPerc, 0),
     tax2Rate: num(item.tax2RateC ?? item.Tax2RateC, 0),
     tax3Rate: num(item.tax3RateC ?? item.Tax3RateC, 0),
-    lineTotal,
+    lineTotal: roundTo(lineTotal, ctx.dp ?? 3),
     stylistId,
     lineType,
     modifier: item.modifier != null ? String(item.modifier).slice(0, 2000) : null,
@@ -471,7 +475,8 @@ function absResolvedLine(line) {
   };
 }
 
-function totalsFromResolved(lines) {
+function totalsFromResolved(lines, dp = 3) {
+  const roundMoney = (v) => roundTo(num(v, 0), dp);
   const subTotal = roundMoney(lines.reduce((s, l) => s + num(l.subtotalAmount), 0));
   const tax1 = roundMoney(lines.reduce((s, l) => s + num(l.tax1Amount), 0));
   const tax2 = roundMoney(lines.reduce((s, l) => s + num(l.tax2Amount), 0));
@@ -715,6 +720,7 @@ function tenderAmounts(mode, totals, splits) {
 
 export async function settleSale(pool, body, authStaff) {
   const companyId = Number(authStaff.company_id);
+  const dp = await getCompanyDecimals(pool, companyId);
 
   const requestedStationId = parseLong(
     body.stationId ?? body.StationID ?? authStaff.station_id ?? authStaff.branch_id
@@ -754,8 +760,8 @@ export async function settleSale(pool, body, authStaff) {
 
   const splits = isMixed
     ? []
-    : buildPaymentSplits(settleBody, paymentMode, settleBody.netAmount);
-  const totals = isMixed ? null : readTotals(settleBody, paymentMode, splits);
+    : buildPaymentSplits(settleBody, paymentMode, settleBody.netAmount, dp);
+  const totals = isMixed ? null : readTotals(settleBody, paymentMode, splits, dp);
   const tender = isMixed ? null : tenderAmounts(paymentMode, totals, splits);
 
   const auditBy = auditUserName(authStaff);
@@ -840,7 +846,7 @@ export async function settleSale(pool, body, authStaff) {
     const primaryStylistId =
       job.primary_stylist_id != null ? Number(job.primary_stylist_id) : null;
     const lines = items
-      .map((it) => resolveLine(it, { jobLinesByLineId, jobLinesByProductId, primaryStylistId }))
+      .map((it) => resolveLine(it, { jobLinesByLineId, jobLinesByProductId, primaryStylistId, dp }))
       .filter(Boolean);
 
     if (!lines.length) {
@@ -876,8 +882,8 @@ export async function settleSale(pool, body, authStaff) {
       const saleLines = lines.filter((l) => num(l.qty) > 0);
       const returnLines = lines.filter((l) => num(l.qty) < 0).map(absResolvedLine);
       if (saleLines.length && returnLines.length) {
-        const saleTotals = totalsFromResolved(saleLines);
-        const returnTotals = totalsFromResolved(returnLines);
+        const saleTotals = totalsFromResolved(saleLines, dp);
+        const returnTotals = totalsFromResolved(returnLines, dp);
         const saleTender = tenderAmounts(paymentMode, saleTotals, []);
         const returnTender = tenderAmounts(paymentMode, returnTotals, []);
 
@@ -902,7 +908,7 @@ export async function settleSale(pool, body, authStaff) {
       } else {
         const onlyReturn = returnLines.length > 0;
         const partLines = onlyReturn ? returnLines : saleLines;
-        const partTotals = totalsFromResolved(partLines);
+        const partTotals = totalsFromResolved(partLines, dp);
         saleRes = await writeOneSettlement(client, {
           ...writeCtx,
           lines: partLines,
@@ -931,7 +937,7 @@ export async function settleSale(pool, body, authStaff) {
       throw conflict('Job could not be cleared after settlement', 'JOB_DELETE_FAILED');
     }
 
-    const resultTotals = isMixed ? totalsFromResolved(lines.filter((l) => num(l.qty) > 0)) : totals;
+    const resultTotals = isMixed ? totalsFromResolved(lines.filter((l) => num(l.qty) > 0), dp) : totals;
     const resultTender = isMixed
       ? tenderAmounts(paymentMode, resultTotals, [])
       : tender;

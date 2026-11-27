@@ -5,6 +5,7 @@ import { generateScopedAutoCode } from '../../utils/autoCode.js';
 import { assertLimitAvailable } from '../../core/services/entitlement.service.js';
 import * as partyLedger from './partyLedger.service.js';
 import { nextDocNo } from '../../shared/services/docSequence.service.js';
+import { getCompanyDecimals, roundTo } from '../../utils/money.js';
 
 function trimOrEmpty(v) {
   if (v == null) return '';
@@ -17,11 +18,11 @@ function sliceOrNull(v, maxLen) {
   return s.slice(0, maxLen);
 }
 
-function parseMoney(v, fallback = 0) {
+function parseMoney(v, fallback = 0, dp = 2) {
   if (v == null || v === '') return fallback;
   const n = Number(v);
   if (!Number.isFinite(n)) return fallback;
-  return Math.round(n * 100) / 100;
+  return roundTo(n, dp);
 }
 
 function parseIntNonNeg(v, fallback = 0) {
@@ -108,6 +109,7 @@ export async function createCustomer(pool, body, authStaff) {
     }
     const customerId = await customerRepo.nextCustomerId(client, companyId);
     const parentAccId = body.parentAccId ?? body.customerParentAccId ?? null;
+    const dp = await getCompanyDecimals(client, companyId);
 
     const created = await customerRepo.insertCustomer(client, {
       companyId,
@@ -128,8 +130,8 @@ export async function createCustomer(pool, body, authStaff) {
       email: sliceOrNull(body.email, 75),
       mobileNo: sliceOrNull(body.mobileNo, 25),
       paymentMode: sliceOrNull(body.paymentMode, 50),
-      creditBalance: parseMoney(body.creditBalance, 0),
-      creditLimit: parseMoney(body.creditLimit, 0),
+      creditBalance: parseMoney(body.creditBalance, 0, dp),
+      creditLimit: parseMoney(body.creditLimit, 0, dp),
       creditPeriod: parseIntNonNeg(body.creditPeriodDays ?? body.creditPeriod, 0),
       customerType: sliceOrNull(body.customerType, 50),
       managedBy: parseManagedBy(body, authStaff),
@@ -206,6 +208,7 @@ export async function updateCustomer(pool, customerId, body, authStaff) {
 
     const branchId = authStaff.branch_id != null ? Number(authStaff.branch_id) : null;
     const parentAccId = body.parentAccId ?? body.customerParentAccId ?? null;
+    const dp = await getCompanyDecimals(client, companyId);
 
     const updated = await customerRepo.updateCustomer(client, companyId, id, {
       customerCode: code,
@@ -224,8 +227,8 @@ export async function updateCustomer(pool, customerId, body, authStaff) {
       email: sliceOrNull(body.email, 75),
       mobileNo: sliceOrNull(body.mobileNo, 25),
       paymentMode: sliceOrNull(body.paymentMode, 50),
-      creditBalance: parseMoney(body.creditBalance, 0),
-      creditLimit: parseMoney(body.creditLimit, 0),
+      creditBalance: parseMoney(body.creditBalance, 0, dp),
+      creditLimit: parseMoney(body.creditLimit, 0, dp),
       creditPeriod: parseIntNonNeg(body.creditPeriodDays ?? body.creditPeriod, 0),
       customerType: sliceOrNull(body.customerType, 50),
       managedBy: parseManagedBy(body, authStaff),

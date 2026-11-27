@@ -1,5 +1,13 @@
 import { pool } from '../../config/db.js';
 import * as appParameterRepo from '../repositories/appParameter.repository.js';
+import { getModuleParameters } from '../../core/services/systemParameter.service.js';
+
+/** POS receipt keys the till reads and its Control Panel writes: header/footer lines + layout toggles + copies. */
+const RECEIPT_KEY = /^(heading[1-7]_counter|receipt_.+)$/;
+
+export function pickReceiptSettings(params) {
+  return Object.fromEntries(Object.entries(params ?? {}).filter(([k]) => RECEIPT_KEY.test(k)));
+}
 
 function parseBranchId(raw) {
   const n = Number(raw);
@@ -15,5 +23,8 @@ export async function getGvTax(authStaff, query = {}) {
   const currencyPrecision = await appParameterRepo.resolveCurrencyPrecision(pool, companyId, branchId);
   const autoRoundOff = await appParameterRepo.resolveAutoRoundOff(pool, companyId, branchId);
   const receiptHeader = await appParameterRepo.resolveReceiptCompanyHeader(pool, companyId, branchId);
-  return { gvtax, currencyPrecision, autoRoundOff, receiptHeader };
+  // Cashier tokens lack core.settings.view (GET /parameters/POS), so receipt layout rides along here.
+  const pos = await getModuleParameters(pool, companyId, 'POS');
+  const receiptSettings = pickReceiptSettings(pos);
+  return { gvtax, currencyPrecision, autoRoundOff, receiptHeader, receiptSettings };
 }

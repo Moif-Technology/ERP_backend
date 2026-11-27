@@ -1,5 +1,6 @@
 import * as trialBalanceRepo from '../repositories/trialBalance.repository.js';
 import { resolveReportBranchId } from '../utils/reportBranch.js';
+import { moneyRounder } from '../../utils/money.js';
 
 function todayIso() {
   const d = new Date();
@@ -32,10 +33,6 @@ function movementMapFromRows(rows) {
     });
   }
   return map;
-}
-
-function round2(n) {
-  return Math.round((Number(n) || 0) * 100) / 100;
 }
 
 function signedNet(dr, cr) {
@@ -75,7 +72,7 @@ function findGroupByAlias(accounts, aliasName) {
     || null;
 }
 
-function createNodeFactory() {
+function createNodeFactory(round) {
   let nextId = 1;
   const nodes = [];
   const add = (parentId, payload) => {
@@ -86,7 +83,7 @@ function createNodeFactory() {
       accountId: payload.accountId != null ? Number(payload.accountId) : 0,
       levelType: payload.levelType,
       name: payload.name,
-      amount: round2(payload.amount),
+      amount: round(payload.amount),
       caluNo: Number(payload.caluNo) || 0,
     });
     return id;
@@ -123,7 +120,7 @@ function appendChildren(accounts, childrenByParent, periodMap, side, parentNodeI
   }
 }
 
-function rollupGroups(nodes) {
+function rollupGroups(nodes, round) {
   const childrenByParent = new Map();
   for (const n of nodes) {
     const pid = n.parentId || 0;
@@ -142,7 +139,7 @@ function rollupGroups(nodes) {
     if (n.levelType !== 'GROUP') continue;
     const kids = childrenByParent.get(n.id) || [];
     if (!kids.length) continue;
-    n.amount = round2(sumSubtree(n.id));
+    n.amount = round(sumSubtree(n.id));
   }
 }
 
@@ -155,6 +152,7 @@ export async function getProfitAndLossTree(pool, authStaff, query) {
   const branchId = resolveReportBranchId(query, authStaff);
   const dateFrom = query.dateFrom || todayIso();
   const dateTo = query.dateTo || dateFrom;
+  const round = await moneyRounder(pool, companyId);
 
   const accounts = (await trialBalanceRepo.listChartAccounts(pool, companyId)).map(mapAccount);
   const childrenByParent = new Map();
@@ -177,8 +175,8 @@ export async function getProfitAndLossTree(pool, authStaff, query) {
   const openingStock = stockValue;
   const closingStock = stockValue;
 
-  const expense = createNodeFactory();
-  const income = createNodeFactory();
+  const expense = createNodeFactory(round);
+  const income = createNodeFactory(round);
 
   // Opening stock
   if (openingStock > 0.005) {
@@ -262,8 +260,8 @@ export async function getProfitAndLossTree(pool, authStaff, query) {
     expense.add(0, { accountId: 0, levelType: 'INFO', name: 'Nett Profit', amount: 0, caluNo: 4 });
   }
 
-  rollupGroups(expense.nodes);
-  rollupGroups(income.nodes);
+  rollupGroups(expense.nodes, round);
+  rollupGroups(income.nodes, round);
 
   const totalDebit = sumCalu(expense.nodes, [3, 4]);
   const totalCredit = sumCalu(income.nodes, [3, 4]);
@@ -274,11 +272,11 @@ export async function getProfitAndLossTree(pool, authStaff, query) {
     branchId: branchId || null,
     expenseNodes: expense.nodes,
     incomeNodes: income.nodes,
-    totalDebit: round2(totalDebit),
-    totalCredit: round2(totalCredit),
-    grossProfit: round2(grossProfit || -grossLoss),
-    netProfit: round2(netProfit || -netLoss),
-    openingStock: round2(openingStock),
-    closingStock: round2(closingStock),
+    totalDebit: round(totalDebit),
+    totalCredit: round(totalCredit),
+    grossProfit: round(grossProfit || -grossLoss),
+    netProfit: round(netProfit || -netLoss),
+    openingStock: round(openingStock),
+    closingStock: round(closingStock),
   };
 }

@@ -3,14 +3,16 @@ import * as settlementRepo from '../../pos/counter-pos/repositories/settlement.r
 import * as supplierPaymentRepo from '../repositories/supplierPayment.repository.js';
 import * as voucherRepo from '../../accounts/repositories/voucher.repository.js';
 import { ensureSupplierLedgerForId } from './partyLedger.service.js';
+import { getCompanyDecimals, roundTo } from '../../utils/money.js';
 
 function num(v, d = 0) {
   const n = Number(v);
   return Number.isFinite(n) ? n : d;
 }
 
-function round3(n) {
-  return Math.round(num(n) * 1000) / 1000;
+/** Money to the company decimal setting (`dp`); was a fixed 3 dp before columns widened to scale 4. */
+function roundAmt(n, dp = 3) {
+  return roundTo(num(n), dp);
 }
 
 function parseBranchId(raw) {
@@ -61,7 +63,7 @@ function mapPaymentStatusFields(payment) {
   };
 }
 
-function allocateFifo(bills, paymentAmount) {
+function allocateFifo(bills, paymentAmount, dp = 3) {
   let remaining = num(paymentAmount);
   const lines = [];
   for (const bill of bills) {
@@ -69,21 +71,21 @@ function allocateFifo(bills, paymentAmount) {
     const current = num(bill.currentAmount);
     if (current <= 0.005) continue;
     const paid = Math.min(remaining, current);
-    const balance = round3(current - paid);
-    lines.push({ ...bill, paidAmount: round3(paid), balance });
-    remaining = round3(remaining - paid);
+    const balance = roundAmt(current - paid, dp);
+    lines.push({ ...bill, paidAmount: roundAmt(paid, dp), balance });
+    remaining = roundAmt(remaining - paid, dp);
   }
   return lines;
 }
 
-function buildBillAllocations(bills, body) {
+function buildBillAllocations(bills, body, dp = 3) {
   const manual = Array.isArray(body.billAllocations) ? body.billAllocations : [];
   if (manual.length) {
     const map = new Map(bills.map((b) => [Number(b.billId), b]));
     const lines = [];
     for (const row of manual) {
       const billId = Number(row.billId);
-      const paid = round3(row.paidAmount);
+      const paid = roundAmt(row.paidAmount, dp);
       if (!Number.isFinite(billId) || paid <= 0) continue;
       const bill = map.get(billId);
       if (!bill) {
@@ -97,7 +99,7 @@ function buildBillAllocations(bills, body) {
         err.status = 400;
         throw err;
       }
-      lines.push({ ...bill, paidAmount: paid, balance: round3(current - paid) });
+      lines.push({ ...bill, paidAmount: paid, balance: roundAmt(current - paid, dp) });
     }
     if (!lines.length) {
       const err = new Error('Enter paid amount on at least one bill');
@@ -107,13 +109,13 @@ function buildBillAllocations(bills, body) {
     return lines;
   }
 
-  const total = round3(body.totalAmount ?? body.amount);
+  const total = roundAmt(body.totalAmount ?? body.amount, dp);
   if (total <= 0) {
     const err = new Error('Payment amount must be greater than zero');
     err.status = 400;
     throw err;
   }
-  const lines = allocateFifo(bills, total);
+  const lines = allocateFifo(bills, total, dp);
   if (!lines.length) {
     const err = new Error('Could not allocate payment to any bill');
     err.status = 400;
@@ -122,7 +124,7 @@ function buildBillAllocations(bills, body) {
   return lines;
 }
 
-function parsePaymentLines(body) {
+function parsePaymentLines(body, dp = 3) {
   const paymentLinesRaw = Array.isArray(body.paymentLines) ? body.paymentLines : [];
   if (!paymentLinesRaw.length) {
     const err = new Error('Add at least one payment ledger line');
@@ -132,7 +134,7 @@ function parsePaymentLines(body) {
   const paymentLines = paymentLinesRaw
     .map((l) => ({
       ledgerId: Number(l.ledgerId ?? l.accountId),
-      amount: round3(l.amount),
+      amount: roundAmt(l.amount, dp),
       narration: l.narration ? String(l.narration).trim().slice(0, 100) : null,
     }))
     .filter((l) => l.ledgerId > 0 && l.amount > 0);
@@ -141,7 +143,7 @@ function parsePaymentLines(body) {
     err.status = 400;
     throw err;
   }
-  const paymentTotal = round3(paymentLines.reduce((s, l) => s + l.amount, 0));
+  const paymentTotal = roundAmt(paymentLines.reduce((s, l) => s + l.amount, 0), dp);
   if (paymentTotal <= 0) {
     const err = new Error('Payment total must be greater than zero');
     err.status = 400;
@@ -251,11 +253,12 @@ async function applyBillAllocations(client, companyId, branchId, allocations, su
 
 async function reverseBillAllocations(client, companyId, branchId, allocations, supplierLedgerId, postDatedCheque) {
   if (postDatedCheque) return;
+  const dp = await getCompanyDecimals(client, companyId);
   for (const a of allocations) {
     if (a.billId > 0) {
       const currentOs = await supplierPaymentRepo.getPurchaseOutstandingBalance(client, companyId, a.billId, branchId);
       await supplierPaymentRepo.updatePurchaseOutstanding(
-        client, companyId, a.billId, branchId, round3(currentOs + a.paidAmount),
+        client, companyId, a.billId, branchId, roundAmt(currentOs + a.paidAmount, dp),
       );
       await supplierPaymentRepo.restorePurchaseBillOutstanding(
         client, companyId, branchId, a.billId, supplierLedgerId, a.paidAmount,
@@ -522,7 +525,8 @@ export async function saveSupplierPayment(authStaff, body) {
     throw err;
   }
 
-  const { paymentLines, paymentTotal } = parsePaymentLines(body);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const { paymentLines, paymentTotal } = parsePaymentLines(body, dp);
 
   const supplier = await supplierPaymentRepo.getSupplierById(pool, companyId, supplierId);
   if (!supplier) {
@@ -545,9 +549,9 @@ export async function saveSupplierPayment(authStaff, body) {
       throw err;
     }
 
-    const allocations = buildBillAllocations(bills, body);
+    const allocations = buildBillAllocations(bills, body, dp);
     await supplierPaymentRepo.assertPostedPurchaseAllocations(client, companyId, allocations);
-    const billPaidTotal = round3(allocations.reduce((s, a) => s + num(a.paidAmount), 0));
+    const billPaidTotal = roundAmt(allocations.reduce((s, a) => s + num(a.paidAmount), 0), dp);
 
     if (Math.abs(billPaidTotal - paymentTotal) > 0.05) {
       const err = new Error(
@@ -688,7 +692,8 @@ export async function updateSupplierPayment(authStaff, transactionId, body) {
   const remarks = body.remarks ? String(body.remarks).trim().slice(0, 200) : null;
   const referenceNo = body.referenceNo ? String(body.referenceNo).trim().slice(0, 100) : null;
 
-  const { paymentLines, paymentTotal } = parsePaymentLines(body);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const { paymentLines, paymentTotal } = parsePaymentLines(body, dp);
 
   const client = await pool.connect();
   try {
@@ -712,9 +717,9 @@ export async function updateSupplierPayment(authStaff, transactionId, body) {
       throw err;
     }
 
-    const allocations = buildBillAllocations(bills, body);
+    const allocations = buildBillAllocations(bills, body, dp);
     await supplierPaymentRepo.assertPostedPurchaseAllocations(client, companyId, allocations);
-    const billPaidTotal = round3(allocations.reduce((s, a) => s + num(a.paidAmount), 0));
+    const billPaidTotal = roundAmt(allocations.reduce((s, a) => s + num(a.paidAmount), 0), dp);
 
     if (Math.abs(billPaidTotal - paymentTotal) > 0.05) {
       const err = new Error(
@@ -969,9 +974,10 @@ export async function clearPdcSupplierPayment(authStaff, transactionId, query = 
 
     const supplierId = payment.supplierId;
     const supplierLedgerId = await ensureSupplierLedgerForId(client, companyId, branchId, supplierId);
+    const dp = await getCompanyDecimals(client, companyId);
     const allocations = (await loadPaymentAllocations(client, companyId, tid)).map((a) => ({
       ...a,
-      balance: round3(Math.max(a.currentAmount - a.paidAmount, 0)),
+      balance: roundAmt(Math.max(a.currentAmount - a.paidAmount, 0), dp),
     }));
 
     await applyBillAllocations(client, companyId, branchId, allocations, supplierLedgerId, false);

@@ -1,6 +1,7 @@
 import * as tenantRepo from '../repositories/tenantAdmin.repository.js';
 import { pool, withTransaction } from '../../config/db.js';
 import * as planService from '../../core/services/plan.service.js';
+import { resolveEntitlementsForStaff } from '../../core/services/entitlement.service.js';
 import {
   registerCompanyInTransaction,
   validateRegisterBody,
@@ -61,11 +62,14 @@ export async function getTenantDetail(companyId) {
     err.status = 404;
     throw err;
   }
-  const [featureOverrides, limitOverrides] = await Promise.all([
+  const [featureOverrides, limitOverrides, access] = await Promise.all([
     tenantRepo.listFeatureOverrides(companyId),
     tenantRepo.listLimitOverrides(companyId),
+    // What the apps actually get: plan ∩ software type + grants + overrides.
+    resolveEntitlementsForStaff({ company_id: companyId }),
   ]);
-  return { tenant, featureOverrides, limitOverrides };
+  const effectiveFeatures = access.meta?.source === 'entitlement-tables' ? access.features : null;
+  return { tenant, featureOverrides, limitOverrides, effectiveFeatures };
 }
 
 const ALLOWED_SUBSCRIPTION_FIELDS = new Set([

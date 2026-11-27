@@ -5,6 +5,9 @@ import * as groupRepo from '../../backoffice/repositories/group.repository.js';
 import * as subGroupRepo from '../../backoffice/repositories/subGroup.repository.js';
 import { findBarcodeConflict, setMasterBarcode } from '../../backoffice/repositories/product.repository.js';
 import { assertBarcodesUnique } from '../../backoffice/services/product.service.js';
+import { getCompanyDecimals, roundTo, STORAGE_DECIMALS } from '../../utils/money.js';
+import { getModuleParameters } from '../../core/services/systemParameter.service.js';
+import { resolveGvTaxRate } from '../../backoffice/repositories/appParameter.repository.js';
 
 function context(authStaff) {
   const companyId = Number(authStaff?.company_id);
@@ -57,7 +60,6 @@ async function resolveGroups(client, ctx, groupName, subGroupName) {
   return { groupId, subGroupId };
 }
 
-const round2 = (n) => Math.round(n * 100) / 100;
 // Blank cell = leave unchanged (null); anything else must be a non-negative number.
 const optNum = (r, ...keys) => {
   const v = pick(r, ...keys);
@@ -66,6 +68,32 @@ const optNum = (r, ...keys) => {
   if (!Number.isFinite(n) || n < 0) throw new Error(`${keys[0]} must be a non-negative number`);
   return n;
 };
+
+// New product prices. VAT % = ctx.vatIn / ctx.vatOut (company VAT, see importRows); 0 = no VAT.
+// Selling price is given without VAT (price_excl_vat / unit_price)
+// or with VAT (price_incl_vat) — one is enough. average_cost is without VAT.
+export function newProductPricing(ctx, row) {
+  const { dp, vatIn, vatOut } = ctx;
+  const averageCost = optNum(row, 'average_cost', 'averageCost') ?? 0;
+  const priceExcl = optNum(row, 'price_excl_vat', 'unit_price', 'unitPrice', 'price');
+  const priceIncl = optNum(row, 'price_incl_vat', 'priceInclVat', 'selling_price');
+  let unitPrice = priceExcl == null ? 0 : roundTo(priceExcl, STORAGE_DECIMALS);
+  let priceWithVat = 0; // 0 → DB trigger derives it from unit_price + output VAT
+  if (priceIncl != null) {
+    priceWithVat = roundTo(priceIncl, dp);
+    if (priceExcl == null) {
+      // Net keeps 4 decimals so it multiplies back to exactly the shelf price.
+      unitPrice = roundTo(priceWithVat / (1 + vatOut / 100), STORAGE_DECIMALS);
+    } else if (Math.abs(roundTo(priceExcl * (1 + vatOut / 100), dp) - priceWithVat) > 10 ** -dp) {
+      throw new Error(`price_excl_vat ${priceExcl} and price_incl_vat ${priceIncl} disagree at VAT ${vatOut}%`);
+    }
+  }
+  return {
+    averageCost, unitPrice, priceWithVat,
+    vatInPct: vatIn, vatInAmount: roundTo(averageCost * vatIn / 100, dp),
+    vatOutPct: vatOut, vatOutAmount: roundTo(unitPrice * vatOut / 100, dp),
+  };
+}
 
 // "Update existing" product import: match by product_code (fallback barcode) and update
 // barcode, costs and branch selling price. unit_price is stored excl. VAT; output_tax_1_rate is VAT %.
@@ -90,16 +118,20 @@ async function updateExistingProduct(client, ctx, row) {
   const priceIncl = optNum(row, 'price_incl_vat', 'selling_price', 'priceInclVat');
   if (vatPct != null && vatPct > 100) throw new Error('vat_percent must be between 0 and 100');
 
+  const { dp } = ctx;
   const rate = vatPct ?? num(product.output_tax_1_rate);
   const currentExcl = num(product.unit_price);
-  let unitPrice = priceExcl;
+  let unitPrice = priceExcl == null ? null : roundTo(priceExcl, STORAGE_DECIMALS);
+  let priceWithVat = null; // null → DB trigger re-derives it from unit_price + VAT
   if (priceIncl != null) {
-    const fromIncl = round2(priceIncl / (1 + rate / 100));
-    const consistent = priceExcl != null && Math.abs(round2(priceExcl * (1 + rate / 100)) - priceIncl) <= 0.01;
-    if (priceExcl == null || (!consistent && Math.abs(priceExcl - currentExcl) < 0.005)) unitPrice = fromIncl;
+    priceWithVat = roundTo(priceIncl, dp);
+    // Net keeps 4 decimals so it multiplies back to exactly the shelf price.
+    const fromIncl = roundTo(priceWithVat / (1 + rate / 100), STORAGE_DECIMALS);
+    const consistent = priceExcl != null && Math.abs(roundTo(priceExcl * (1 + rate / 100), dp) - priceWithVat) <= 10 ** -dp;
+    if (priceExcl == null || (!consistent && Math.abs(priceExcl - currentExcl) < 0.00005)) unitPrice = fromIncl;
     else if (!consistent) throw new Error(`price_excl_vat ${priceExcl} and price_incl_vat ${priceIncl} disagree at VAT ${rate}%`);
   }
-  const vatAmount = unitPrice != null || vatPct != null ? round2((unitPrice ?? currentExcl) * rate / 100) : null;
+  const vatAmount = unitPrice != null || vatPct != null ? roundTo((unitPrice ?? currentExcl) * rate / 100, dp) : null;
 
   const barcodeChanged = Boolean(barcode) && !matchedByBarcode
     && barcode.toLowerCase() !== text(product.barcode).toLowerCase();
@@ -112,7 +144,7 @@ async function updateExistingProduct(client, ctx, row) {
   }
   await repo.updateInventoryPricing(client, {
     ...ctx, productId: Number(product.product_id),
-    averageCost, purchaseCost, unitPrice, vatPct, vatAmount,
+    averageCost, purchaseCost, unitPrice, vatPct, vatAmount, priceWithVat,
   });
 }
 
@@ -127,6 +159,16 @@ export async function importRows(_pool, authStaff, body) {
 
   const result = await withTransaction(async (client) => {
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`tools-import:${ctx.companyId}:${entityType}`]);
+    ctx.dp = await getCompanyDecimals(client, ctx.companyId);
+    if (entityType === 'products') {
+      // Same VAT a new product gets in Product Entry: Inventory VAT In / Out when set (> 0),
+      // otherwise the company VAT (gvtax) that typing a price applies.
+      const inv = await getModuleParameters(client, ctx.companyId, 'INVENTORY');
+      const gv = num(await resolveGvTaxRate(client, ctx.companyId, ctx.branchId));
+      const pct = (v) => Math.min(100, Math.max(0, num(v)));
+      ctx.vatIn = pct(num(inv.default_vat_in_pct) || gv);
+      ctx.vatOut = pct(num(inv.default_vat_out_pct) || gv);
+    }
     if (entityType === 'products-update') {
       // Same company-wide lock product entry takes, so barcode claims can't race.
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text))', [`core.product_master:${ctx.companyId}`]);
@@ -155,17 +197,26 @@ export async function importRows(_pool, authStaff, body) {
             text(pick(row, 'group_name', 'groupName', 'group', 'category')),
             text(pick(row, 'sub_group_name', 'subGroupName', 'sub_group', 'subgroup', 'sub_category')),
           );
+          // Supplier matched by name; a new name creates the supplier, like group_name does.
+          const supplierName = text(pick(row, 'supplier_name', 'supplierName', 'supplier'));
+          let supplierId = supplierName ? await repo.findSupplierByName(client, ctx.companyId, supplierName) : null;
+          if (supplierName && supplierId == null) {
+            supplierId = nextSupplierId++;
+            await repo.insertSupplier(client, {
+              ...ctx, supplierId, supplierName,
+              supplierCode: await nextDocNo(client, { ...ctx, sequenceCode: 'SUPPLIER' }),
+            });
+          }
           await repo.insertProduct(client, {
             ...ctx, productId: nextProductId++, inventoryId: nextInventoryId++, productCode, barcode, productName,
-            groupId, subGroupId,
-            shortName: text(pick(row, 'short_name', 'shortName')),
+            groupId, subGroupId, supplierId,
+            shortName: text(pick(row, 'short_description', 'short_name', 'shortDescription', 'shortName')),
             brandName: text(pick(row, 'brand_name', 'brandName')),
             unitName: text(pick(row, 'unit_name', 'unitName')),
             productType: text(pick(row, 'product_type', 'productType')),
             stockType: text(pick(row, 'stock_type', 'stockType')),
             qtyOnHand: num(pick(row, 'qty_on_hand', 'qtyOnHand')),
-            averageCost: num(pick(row, 'average_cost', 'averageCost')),
-            unitPrice: num(pick(row, 'unit_price', 'unitPrice')),
+            ...newProductPricing(ctx, row),
             reorderLevel: num(pick(row, 'reorder_level', 'reorderLevel')),
             reorderQty: num(pick(row, 'reorder_qty', 'reorderQty')),
             locationCode: text(pick(row, 'location_code', 'locationCode')),

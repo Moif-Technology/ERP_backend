@@ -7,6 +7,7 @@ import * as saleEntryService from '../../backoffice/services/saleEntry.service.j
 import * as accountHeadRepo from '../../accounts/repositories/accountHead.repository.js';
 import * as vanRepo from '../repositories/van.repository.js';
 import { pool } from '../../config/db.js';
+import { moneyRounder } from '../../utils/money.js';
 
 export async function login({ username, password }) {
   if (!username || !password) {
@@ -112,6 +113,7 @@ export async function getDaySummary(authStaff, dateStr) {
   const date      = dateStr || new Date().toISOString().slice(0, 10);
 
   const rows = await vanRepo.getVanDaySummary(pool, companyId, branchId, staffId, date);
+  const round = await moneyRounder(pool, companyId);
 
   let totalRevenue = 0;
   let cashAmount   = 0;
@@ -137,10 +139,10 @@ export async function getDaySummary(authStaff, dateStr) {
 
   return {
     date,
-    totalRevenue: Math.round(totalRevenue * 100) / 100,
+    totalRevenue: round(totalRevenue),
     billCount:    rows.length,
-    cashAmount:   Math.round(cashAmount   * 100) / 100,
-    creditAmount: Math.round(creditAmount * 100) / 100,
+    cashAmount:   round(cashAmount),
+    creditAmount: round(creditAmount),
     sales,
   };
 }

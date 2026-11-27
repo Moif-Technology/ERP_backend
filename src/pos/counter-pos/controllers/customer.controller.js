@@ -20,3 +20,16 @@ export async function searchCustomers(req, res) {
     return handleError(res, err, 'Customer search failed');
   }
 }
+
+/**
+ * GET /api/counter-pos/customers/snapshot
+ * Every customer of the company (search shape) for the terminal's offline cache.
+ */
+export async function customerSnapshot(req, res) {
+  try {
+    const customers = await customerService.searchCustomers(req.authStaff, '', 20000, 20000);
+    return res.json({ customers, generatedAt: new Date().toISOString() });
+  } catch (err) {
+    return handleError(res, err, 'Customer snapshot failed');
+  }
+}

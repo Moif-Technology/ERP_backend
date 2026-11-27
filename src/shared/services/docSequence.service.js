@@ -106,6 +106,11 @@ export const SEQUENCE_DEFS = {
   // ── SERVICE — Transactional (YEARLY reset) ───────────────────────────────
   CASE:           { module: 'SERVICE', prefix: 'SC',  padLength: 4, resetRule: 'YEARLY', sequenceName: 'Case' },
   CASE_INVOICE:   { module: 'SERVICE', prefix: 'SCI', padLength: 4, resetRule: 'YEARLY', sequenceName: 'Case Invoice' },
+
+  // ── ASSET — company-wide (always issued on the company's first branch) ────
+  ASSET:          { module: 'ASSET', prefix: 'AST',  padLength: 5, resetRule: 'NEVER',  sequenceName: 'Asset Code' },
+  ASSET_OUT:      { module: 'ASSET', prefix: 'AOUT', padLength: 4, resetRule: 'YEARLY', sequenceName: 'Asset Scan Out' },
+  ASSET_IN:       { module: 'ASSET', prefix: 'AIN',  padLength: 4, resetRule: 'YEARLY', sequenceName: 'Asset Scan In' },
 };
 
 /**

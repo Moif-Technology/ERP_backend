@@ -721,25 +721,30 @@ export async function outstandingLPO(pool, companyId, branchId) {
 
 /* ───────────────────────── STOCK ───────────────────────── */
 
-// Stock Summary — on-hand + value per product × branch, with in/out within period.
-// branchId null = every branch (one row per product × branch; the service pivots
-// it into a matrix). filters: { supplierId (last supplier), groupId, subGroupId, product }.
-export async function stockSummary(pool, companyId, branchId, dateFrom, dateTo, filters = {}) {
-  const params = [companyId, dateFrom, dateTo];
+// Live Stock Summary — on-hand + value per product × branch, with all-time sold /
+// sales-return qty. branchId null = every branch (one row per product × branch;
+// the service folds it per product). filters: { supplierId (last supplier), groupId, subGroupId, product }.
+export async function stockSummary(pool, companyId, branchId, filters = {}) {
+  const params = [companyId];
   let branchSql = '';
-  if (branchId != null) { params.push(branchId); branchSql = ` AND i.branch_id = $${params.length}`; }
+  let logBranchSql = '';
+  if (branchId != null) {
+    params.push(branchId);
+    branchSql = ` AND i.branch_id = $${params.length}`;
+    logBranchSql = ` AND ple.branch_id = $${params.length}`;
+  }
   let supplierSql = '';
   if (filters.supplierId != null) { params.push(filters.supplierId); supplierSql = ` AND pm.last_supplier_id = $${params.length}`; }
   const productSql = productFilterSql(filters, params, 'pm');
+  // Sale logs are signed (sale −, edit/cancel reversal +), so net them: sold = −SUM.
   const { rows } = await pool.query(
     `WITH mv AS (
        SELECT ple.branch_id, ple.product_id,
-              SUM(CASE WHEN ple.qty > 0 THEN ple.qty ELSE 0 END) AS in_qty,
-              SUM(CASE WHEN ple.qty < 0 THEN -ple.qty ELSE 0 END) AS out_qty
+              -SUM(CASE WHEN ple.transaction_type IN ('SALES', 'SALES_CANCEL') THEN ple.qty ELSE 0 END) AS sold_qty,
+               SUM(CASE WHEN ple.transaction_type = 'SALES_RETURN' THEN ple.qty ELSE 0 END) AS return_qty
          FROM ops.product_log_entry ple
         WHERE ple.company_id = $1
-          AND ple.transaction_date >= $2::date
-          AND ple.transaction_date < ($3::date + interval '1 day')
+          AND ple.transaction_type IN ('SALES', 'SALES_CANCEL', 'SALES_RETURN')${logBranchSql}
         GROUP BY ple.branch_id, ple.product_id
      ),
      grp AS (
@@ -752,6 +757,7 @@ export async function stockSummary(pool, companyId, branchId, dateFrom, dateTo, 
      )
      SELECT i.branch_id,
             COALESCE(bm.branch_name, '') AS branch_name,
+            COALESCE(bm.location_type, 'SHOP') AS location_type,
             pm.product_id,
             pm.product_code AS code,
             COALESCE(pm.barcode, '') AS barcode,
@@ -762,8 +768,8 @@ export async function stockSummary(pool, companyId, branchId, dateFrom, dateTo, 
             COALESCE(i.qty_on_hand,0) AS close_qty,
             COALESCE(NULLIF(i.average_cost,0), i.last_purchase_cost, 0) AS cost_price,
             COALESCE(i.qty_on_hand,0) * COALESCE(NULLIF(i.average_cost,0), i.last_purchase_cost, 0) AS stock_value,
-            COALESCE(mv.in_qty,0) AS in_qty,
-            COALESCE(mv.out_qty,0) AS out_qty
+            COALESCE(mv.sold_qty,0) AS sold_qty,
+            COALESCE(mv.return_qty,0) AS return_qty
        FROM core.product_inventory i
        JOIN core.product_master pm
          ON pm.company_id = i.company_id AND pm.product_id = i.product_id
@@ -780,6 +786,196 @@ export async function stockSummary(pool, companyId, branchId, dateFrom, dateTo, 
         AND UPPER(REPLACE(TRIM(COALESCE(pm.stock_type, '')), '-', ' ')) <> 'NON INVENTORY'
         ${branchSql}${supplierSql}${productSql}
       ORDER BY pm.product_name ASC, i.branch_id ASC
+      LIMIT 50000`,
+    params,
+  );
+  return rows;
+}
+
+// Shop Reconciliation — per product at one shop within the period: received from
+// other locations (posted transfers in), sold / sales-returned at the shop, and
+// returned to storage (posted transfers out). Transfers are read from the posted
+// documents, not the log, because a cancel writes a reversing TRANSFER log row.
+// Lists every product the shop carries (moved ones first) unless filters.onlyMoved.
+export async function shopReconciliation(pool, companyId, shopId, dateFrom, dateTo, filters = {}) {
+  const params = [companyId, shopId, dateFrom, dateTo];
+  const productSql = productFilterSql(filters, params, 'pm');
+  const { rows } = await pool.query(
+    `WITH tr AS (
+       SELECT d.product_id,
+              SUM(CASE WHEN m.transfer_to_branch_id = $2 THEN d.qty ELSE 0 END) AS received_qty,
+              SUM(CASE WHEN m.transfer_from_branch_id = $2 THEN d.qty ELSE 0 END) AS returned_qty,
+              COUNT(*) FILTER (WHERE m.transfer_from_branch_id = $2) AS returned_lines
+         FROM ops.transfer_master m
+         JOIN ops.transfer_detail d
+           ON d.company_id = m.company_id AND d.branch_id = m.branch_id AND d.transfer_id = m.transfer_id
+        WHERE m.company_id = $1
+          AND m.post_status = 'POSTED'
+          AND (m.transfer_to_branch_id = $2 OR m.transfer_from_branch_id = $2)
+          AND m.transfer_date >= $3::date
+          AND m.transfer_date < ($4::date + interval '1 day')
+        GROUP BY d.product_id
+     ),
+     sl AS (
+       SELECT ple.product_id,
+              -SUM(CASE WHEN ple.transaction_type IN ('SALES', 'SALES_CANCEL') THEN ple.qty ELSE 0 END) AS sold_qty,
+               SUM(CASE WHEN ple.transaction_type = 'SALES_RETURN' THEN ple.qty ELSE 0 END) AS return_qty
+         FROM ops.product_log_entry ple
+        WHERE ple.company_id = $1 AND ple.branch_id = $2
+          AND ple.transaction_type IN ('SALES', 'SALES_CANCEL', 'SALES_RETURN')
+          AND ple.transaction_date >= $3::date
+          AND ple.transaction_date < ($4::date + interval '1 day')
+        GROUP BY ple.product_id
+     ),
+     ids AS (
+       SELECT product_id FROM tr UNION SELECT product_id FROM sl
+       ${filters.onlyMoved ? '' : `UNION
+       SELECT i0.product_id
+         FROM core.product_inventory i0
+         JOIN core.product_master p0 ON p0.company_id = i0.company_id AND p0.product_id = i0.product_id
+        WHERE i0.company_id = $1 AND i0.branch_id = $2
+          AND COALESCE(i0.record_status, 'ACTIVE') = 'ACTIVE'
+          AND COALESCE(p0.record_status, 'ACTIVE') = 'ACTIVE'`}
+     ),
+     grp AS (
+       SELECT DISTINCT ON (group_id) group_id, group_description
+         FROM biz.group_master WHERE company_id = $1 ORDER BY group_id, id
+     ),
+     sgrp AS (
+       SELECT DISTINCT ON (sub_group_id) sub_group_id, sub_group_description
+         FROM biz.sub_group_master WHERE company_id = $1 ORDER BY sub_group_id, id
+     )
+     SELECT pm.product_id,
+            pm.product_code AS code,
+            COALESCE(pm.barcode, '') AS barcode,
+            pm.product_name AS product,
+            COALESCE(g.group_description, '') AS grp,
+            COALESCE(sg.sub_group_description, '') AS sub_grp,
+            COALESCE(NULLIF(i.average_cost, 0), i.last_purchase_cost, 0) AS cost_price,
+            COALESCE(tr.received_qty, 0) AS received_qty,
+            COALESCE(tr.returned_qty, 0) AS returned_qty,
+            COALESCE(tr.returned_lines, 0) AS returned_lines,
+            COALESCE(sl.sold_qty, 0) AS sold_qty,
+            COALESCE(sl.return_qty, 0) AS return_qty
+       FROM ids
+       JOIN core.product_master pm
+         ON pm.company_id = $1 AND pm.product_id = ids.product_id
+       LEFT JOIN core.product_inventory i
+         ON i.company_id = $1 AND i.branch_id = $2 AND i.product_id = ids.product_id
+       LEFT JOIN tr ON tr.product_id = ids.product_id
+       LEFT JOIN sl ON sl.product_id = ids.product_id
+       LEFT JOIN grp g ON g.group_id = pm.group_id
+       LEFT JOIN sgrp sg ON sg.sub_group_id = pm.subgroup_id
+      WHERE UPPER(REPLACE(TRIM(COALESCE(pm.stock_type, '')), '-', ' ')) <> 'NON INVENTORY'${productSql}
+      ORDER BY (tr.product_id IS NOT NULL OR sl.product_id IS NOT NULL) DESC, pm.product_name ASC
+      LIMIT 50000`,
+    params,
+  );
+  return rows;
+}
+
+// Stock Discrepancy — one row per product: every shop's flow in the period (same
+// rules as shopReconciliation, as a JSON array) + the store's stock at period end.
+// Store = non-SHOP locations; end-of-period qty = on hand now − movements logged after dateTo.
+export async function stockDiscrepancy(pool, companyId, dateFrom, dateTo, filters = {}) {
+  const params = [companyId, dateFrom, dateTo];
+  let productSql = productFilterSql(filters, params, 'pm');
+  if (filters.supplierId != null) { params.push(filters.supplierId); productSql += ` AND pm.last_supplier_id = $${params.length}`; }
+  const { rows } = await pool.query(
+    `WITH loc AS (
+       SELECT branch_id, UPPER(COALESCE(location_type, 'SHOP')) = 'SHOP' AS is_shop
+         FROM core.branch_master WHERE company_id = $1 AND status = 'ACTIVE'
+     ),
+     tr AS (
+       SELECT s.branch_id, d.product_id,
+              SUM(CASE WHEN m.transfer_to_branch_id = s.branch_id THEN d.qty ELSE 0 END) AS received_qty,
+              SUM(CASE WHEN m.transfer_from_branch_id = s.branch_id THEN d.qty ELSE 0 END) AS returned_qty,
+              0 AS sold_qty, 0 AS return_qty,
+              COUNT(*) FILTER (WHERE m.transfer_from_branch_id = s.branch_id) AS returned_lines
+         FROM ops.transfer_master m
+         JOIN ops.transfer_detail d
+           ON d.company_id = m.company_id AND d.branch_id = m.branch_id AND d.transfer_id = m.transfer_id
+         JOIN loc s ON s.is_shop AND s.branch_id IN (m.transfer_to_branch_id, m.transfer_from_branch_id)
+        WHERE m.company_id = $1
+          AND m.post_status = 'POSTED'
+          AND m.transfer_date >= $2::date
+          AND m.transfer_date < ($3::date + interval '1 day')
+        GROUP BY s.branch_id, d.product_id
+     ),
+     sl AS (
+       SELECT ple.branch_id, ple.product_id, 0 AS received_qty, 0 AS returned_qty,
+              -SUM(CASE WHEN ple.transaction_type IN ('SALES', 'SALES_CANCEL') THEN ple.qty ELSE 0 END) AS sold_qty,
+               SUM(CASE WHEN ple.transaction_type = 'SALES_RETURN' THEN ple.qty ELSE 0 END) AS return_qty,
+              0 AS returned_lines
+         FROM ops.product_log_entry ple
+         JOIN loc s ON s.is_shop AND s.branch_id = ple.branch_id
+        WHERE ple.company_id = $1
+          AND ple.transaction_type IN ('SALES', 'SALES_CANCEL', 'SALES_RETURN')
+          AND ple.transaction_date >= $2::date
+          AND ple.transaction_date < ($3::date + interval '1 day')
+        GROUP BY ple.branch_id, ple.product_id
+     ),
+     mv AS (
+       SELECT branch_id, product_id,
+              SUM(received_qty) AS received_qty, SUM(returned_qty) AS returned_qty,
+              SUM(sold_qty) AS sold_qty, SUM(return_qty) AS return_qty,
+              SUM(returned_lines) AS returned_lines
+         FROM (SELECT * FROM tr UNION ALL SELECT * FROM sl) x
+        GROUP BY branch_id, product_id
+     ),
+     store AS (
+       SELECT x.product_id, SUM(x.qty) AS store_qty, MAX(x.cost) AS cost_price
+         FROM (
+           SELECT i.product_id, COALESCE(i.qty_on_hand, 0) AS qty,
+                  COALESCE(NULLIF(i.average_cost, 0), i.last_purchase_cost, 0) AS cost
+             FROM core.product_inventory i
+             JOIN loc s ON NOT s.is_shop AND s.branch_id = i.branch_id
+            WHERE i.company_id = $1 AND COALESCE(i.record_status, 'ACTIVE') = 'ACTIVE'
+           UNION ALL
+           SELECT ple.product_id, -ple.qty, NULL
+             FROM ops.product_log_entry ple
+             JOIN loc s ON NOT s.is_shop AND s.branch_id = ple.branch_id
+            WHERE ple.company_id = $1
+              AND ple.transaction_date >= ($3::date + interval '1 day')
+         ) x
+        GROUP BY x.product_id
+     ),
+     ids AS (
+       SELECT DISTINCT product_id FROM mv
+       ${filters.onlyMoved ? '' : 'UNION SELECT product_id FROM store'}
+     ),
+     grp AS (
+       SELECT DISTINCT ON (group_id) group_id, group_description
+         FROM biz.group_master WHERE company_id = $1 ORDER BY group_id, id
+     ),
+     sgrp AS (
+       SELECT DISTINCT ON (sub_group_id) sub_group_id, sub_group_description
+         FROM biz.sub_group_master WHERE company_id = $1 ORDER BY sub_group_id, id
+     )
+     SELECT pm.product_id,
+            pm.product_code AS code,
+            COALESCE(pm.barcode, '') AS barcode,
+            pm.product_name AS product,
+            COALESCE(g.group_description, '') AS grp,
+            COALESCE(sg.sub_group_description, '') AS sub_grp,
+            COALESCE(NULLIF(st.cost_price, 0),
+                     (SELECT MAX(COALESCE(NULLIF(i2.average_cost, 0), i2.last_purchase_cost, 0))
+                        FROM core.product_inventory i2
+                       WHERE i2.company_id = $1 AND i2.product_id = ids.product_id), 0) AS cost_price,
+            COALESCE(st.store_qty, 0) AS store_qty,
+            COALESCE((SELECT json_agg(json_build_object(
+                               'shopId', mv.branch_id, 'received', mv.received_qty, 'returned', mv.returned_qty,
+                               'sold', mv.sold_qty, 'ret', mv.return_qty, 'returnedLines', mv.returned_lines))
+                        FROM mv WHERE mv.product_id = ids.product_id), '[]'::json) AS shops
+       FROM ids
+       JOIN core.product_master pm
+         ON pm.company_id = $1 AND pm.product_id = ids.product_id
+       LEFT JOIN store st ON st.product_id = ids.product_id
+       LEFT JOIN grp g ON g.group_id = pm.group_id
+       LEFT JOIN sgrp sg ON sg.sub_group_id = pm.subgroup_id
+      WHERE COALESCE(pm.record_status, 'ACTIVE') = 'ACTIVE'
+        AND UPPER(REPLACE(TRIM(COALESCE(pm.stock_type, '')), '-', ' ')) <> 'NON INVENTORY'${productSql}
+      ORDER BY pm.product_name ASC
       LIMIT 50000`,
     params,
   );

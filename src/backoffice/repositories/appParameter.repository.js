@@ -1,6 +1,7 @@
 /**
  * Company / branch application parameters (core.app_parameter + company overrides).
  */
+import { getCompanyDecimals } from '../../utils/money.js';
 
 const GV_TAX_KEYS = ['gvtax', 'gv_tax', 'gov_tax', 'tax1'];
 
@@ -97,26 +98,12 @@ export async function resolveGvTaxRate(db, companyId, branchId = null) {
   return 5;
 }
 
-const CURRENCY_PRECISION_KEYS = [
-  'currency_precision',
-  'currencyprecession',
-  'currency_precession',
-];
-
-/** Decimal places for money display (legacy currencyPrecession / currency_precision). */
-export async function resolveCurrencyPrecision(db, companyId, branchId = null) {
-  for (const key of CURRENCY_PRECISION_KEYS) {
-    const fromApp = await getAppParameterNumeric(db, companyId, branchId, key);
-    if (fromApp != null) return Math.min(6, Math.max(0, Math.trunc(fromApp)));
-  }
-
-  const fromPos = await getCompanyModuleSetting(db, companyId, 'POS', 'currency_precision');
-  if (fromPos != null) return Math.min(6, Math.max(0, Math.trunc(fromPos)));
-
-  const fromDef = await getParameterDefinitionDefault(db, 'POS', 'currency_precision');
-  if (fromDef != null) return Math.min(6, Math.max(0, Math.trunc(fromDef)));
-
-  return 2;
+/**
+ * Decimal places for money. Single source: Company Profile (core.company_master.decimal_places).
+ * The old POS currency_precision parameter was folded into it by migration 144.
+ */
+export async function resolveCurrencyPrecision(db, companyId) {
+  return getCompanyDecimals(db, companyId);
 }
 
 const AUTO_ROUND_OFF_KEYS = ['autoroundoff', 'auto_round_off', 'auto_roundoff'];

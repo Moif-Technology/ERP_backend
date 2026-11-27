@@ -14,6 +14,7 @@ stockTransferRouter.use(authMiddleware);
 stockTransferRouter.get('/',            transferFeature, ctrl.listTransfers);
 stockTransferRouter.post('/',           transferFeature, ctrl.createTransfer);
 stockTransferRouter.get('/stock',       transferFeature, ctrl.getStockAtBranch);
+stockTransferRouter.get('/stock-all',   transferFeature, ctrl.listStockAtBranch);
 stockTransferRouter.get('/:id',         transferFeature, ctrl.getTransfer);
 stockTransferRouter.put('/:id',         transferFeature, ctrl.updateTransfer);
 stockTransferRouter.post('/:id/post',   transferFeature, ctrl.postTransfer);

@@ -3,6 +3,7 @@ import * as branchRepo from '../../shared/repositories/branch.repository.js';
 import * as quotationRepo from '../repositories/quotation.repository.js';
 import { actorStaffPk } from '../../utils/actorStaff.js';
 import { nextDocNo } from '../../shared/services/docSequence.service.js';
+import { getCompanyDecimals, roundTo } from '../../utils/money.js';
 
 function trimOrEmpty(v) {
   if (v == null) return '';
@@ -21,11 +22,11 @@ function parseBranchId(raw) {
   return n;
 }
 
-function parseMoney(v, fallback = 0) {
+function parseMoney(v, fallback = 0, dp = 2) {
   if (v == null || v === '') return fallback;
   const n = Number(v);
   if (!Number.isFinite(n)) return fallback;
-  return Math.round(n * 100) / 100;
+  return roundTo(n, dp);
 }
 
 function parseQty(v, fallback = 1) {
@@ -140,10 +141,12 @@ async function prepareQuotationDocument(pool, body, authStaff) {
   }
 
   const quotationDate = parseDateOrNow(body.quotationDate);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const round = (v) => roundTo(v, dp);
   const customerRefNo = sliceOrNull(body.customerRefNo, 50);
   const customerRefDate = parseOptionalDate(body.customerRefDate);
-  const headerDiscount = parseMoney(body.discountAmount, 0);
-  const roundOff = parseMoney(body.roundOff, 0);
+  const headerDiscount = parseMoney(body.discountAmount, 0, dp);
+  const roundOff = parseMoney(body.roundOff, 0, dp);
   const quotationTerms = sliceOrNull(body.quotationTerms, 2000);
   const remarks = sliceOrNull(body.remarks, 500);
 
@@ -192,17 +195,17 @@ async function prepareQuotationDocument(pool, body, authStaff) {
       throw err;
     }
     const qty = parseQty(L.qty, 1);
-    const unitPrice = parseMoney(L.unitPrice, 0);
-    const itemDiscount = parseMoney(L.itemDiscount ?? L.item_discount, 0);
+    const unitPrice = parseMoney(L.unitPrice, 0, dp);
+    const itemDiscount = parseMoney(L.itemDiscount ?? L.item_discount, 0, dp);
     const tax1Rate = parseMoney(L.taxPercent ?? L.tax1Rate ?? L.tax_1_rate, 0);
-    const sub = Math.round((qty * unitPrice - itemDiscount) * 100) / 100;
+    const sub = round(qty * unitPrice - itemDiscount);
     if (sub < 0) {
       const err = new Error(`Line ${i + 1}: invalid amounts`);
       err.status = 400;
       throw err;
     }
-    const tax1Amount = Math.round(sub * (tax1Rate / 100) * 100) / 100;
-    const lineTotal = Math.round((sub + tax1Amount) * 100) / 100;
+    const tax1Amount = round(sub * (tax1Rate / 100));
+    const lineTotal = round(sub + tax1Amount);
     const desc =
       sliceOrNull(L.description ?? L.productDescription, 1000) ||
       sliceOrNull(prow.short_name || prow.product_name, 1000) ||
@@ -227,18 +230,18 @@ async function prepareQuotationDocument(pool, body, authStaff) {
 
   const linesSubtotal = normalizedLines.reduce((s, L) => s + L.subtotalAmount, 0);
   const linesTax = normalizedLines.reduce((s, L) => s + L.tax1Amount, 0);
-  const subRounded = Math.round(linesSubtotal * 100) / 100;
-  const taxRounded = Math.round(linesTax * 100) / 100;
+  const subRounded = round(linesSubtotal);
+  const taxRounded = round(linesTax);
   const disc = Math.min(Math.max(headerDiscount, 0), subRounded);
-  const taxableAfterDisc = Math.round((subRounded - disc) * 100) / 100;
+  const taxableAfterDisc = round(subRounded - disc);
   const effTaxRate =
     subRounded > 0.0001 ? Math.round((taxRounded / subRounded) * 10000) / 100 : 0;
   const headerTax =
     subRounded > 0.0001
-      ? Math.round(taxableAfterDisc * (taxRounded / subRounded) * 100) / 100
+      ? round(taxableAfterDisc * (taxRounded / subRounded))
       : 0;
   const net =
-    Math.round((taxableAfterDisc + headerTax + roundOff) * 100) / 100;
+    round(taxableAfterDisc + headerTax + roundOff);
 
   return {
     companyId,

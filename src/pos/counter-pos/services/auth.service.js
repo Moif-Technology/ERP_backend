@@ -21,12 +21,60 @@ function assertCounterPosAllowed(staffRow) {
   }
 }
 
-function assertDeviceEnrollmentAdmin(staffRow) {
+function isEnrollmentAdmin(staffRow) {
   const roleId = Number(staffRow?.role_id);
   const roleName = String(staffRow?.role_name || '').trim().toLowerCase();
-  if (roleId === 1 || roleName === 'admin' || roleName === 'owner') return;
+  return roleId === 1 || roleName === 'admin' || roleName === 'owner';
+}
+
+function assertDeviceEnrollmentAdmin(staffRow) {
+  if (isEnrollmentAdmin(staffRow)) return;
   const err = new Error('Only an admin can enroll POS devices');
   err.status = 403;
+  throw err;
+}
+
+/**
+ * The admin authorising an enroll / counter change:
+ *  - adminPin: "Change counter" on an already-enrolled terminal. Company comes from that
+ *    terminal's enrollment; only admin staff of that company are bcrypt-checked.
+ *  - adminUsername + adminPassword: first-time setup (any terminal).
+ * Both routes sit behind authLimiter (index.js).
+ */
+async function resolveEnrollAdmin({ adminUsername, adminPassword, adminPin, deviceToken }) {
+  if (adminPin != null && adminPin !== '') {
+    const pinStr = String(adminPin).trim();
+    if (!/^\d{4,6}$/.test(pinStr)) {
+      const err = new Error('Invalid admin PIN'); err.status = 401; throw err;
+    }
+    const enrollment = await deviceRepo.findByToken(pool, String(deviceToken || '').trim());
+    if (!enrollment) {
+      const err = new Error('Device not enrolled'); err.status = 401; throw err;
+    }
+    const admins = (await staffRepo.findAllActiveStaffForCompany(pool, Number(enrollment.company_id)))
+      .filter(isEnrollmentAdmin)
+      .slice(0, LEGACY_PIN_SCAN_CAP);
+    for (const row of admins) {
+      if (await bcrypt.compare(pinStr, row.staff_pin)) return row;
+    }
+    const err = new Error('Invalid admin PIN'); err.status = 401; throw err;
+  }
+
+  if (!adminUsername || !adminPassword) {
+    const err = new Error('Email and password are required');
+    err.status = 400;
+    throw err;
+  }
+  const { rows } = await staffRepo.findLoginCandidates(pool, String(adminUsername).trim());
+  const active = rows.filter((r) => r.record_status === 'ACTIVE');
+  for (const row of active) {
+    if (await bcrypt.compare(String(adminPassword), row.password_hash)) {
+      assertDeviceEnrollmentAdmin(row);
+      return row;
+    }
+  }
+  const err = new Error('Invalid credentials');
+  err.status = 401;
   throw err;
 }
 
@@ -43,37 +91,14 @@ function stationInUseError(stationName, other) {
   return err;
 }
 
-export async function enrollDevice({ adminUsername, adminPassword, deviceToken, stationId, label, takeOver }) {
-  if (!adminUsername || !adminPassword) {
-    const err = new Error('Email and password are required');
-    err.status = 400;
-    throw err;
-  }
+export async function enrollDevice({ adminUsername, adminPassword, adminPin, deviceToken, stationId, label, takeOver }) {
   if (!deviceToken) {
     const err = new Error('deviceToken is required');
     err.status = 400;
     throw err;
   }
 
-  const { rows } = await staffRepo.findLoginCandidates(pool, String(adminUsername).trim());
-  const active = rows.filter((r) => r.record_status === 'ACTIVE');
-  if (active.length === 0) {
-    const err = new Error('Invalid credentials');
-    err.status = 401;
-    throw err;
-  }
-
-  let adminRow = null;
-  for (const row of active) {
-    const ok = await bcrypt.compare(String(adminPassword), row.password_hash);
-    if (ok) { adminRow = row; break; }
-  }
-  if (!adminRow) {
-    const err = new Error('Invalid credentials');
-    err.status = 401;
-    throw err;
-  }
-  assertDeviceEnrollmentAdmin(adminRow);
+  const adminRow = await resolveEnrollAdmin({ adminUsername, adminPassword, adminPin, deviceToken });
 
   const companyId = Number(adminRow.company_id);
 
@@ -138,28 +163,8 @@ const COUNTER_POS_ALLOWED_TYPES = new Set(['COUNTER-POS', 'ERP', null, undefined
  * Verify admin credentials and return available COUNTER_POS stations for that company.
  * Used by the EnrollPage so the admin can pick which station to assign the device to.
  */
-export async function listStationsForEnroll({ adminUsername, adminPassword, deviceToken }) {
-  if (!adminUsername || !adminPassword) {
-    const err = new Error('Email and password are required');
-    err.status = 400;
-    throw err;
-  }
-
-  const { rows } = await staffRepo.findLoginCandidates(pool, String(adminUsername).trim());
-  const active = rows.filter((r) => r.record_status === 'ACTIVE');
-  if (active.length === 0) {
-    const err = new Error('Invalid credentials'); err.status = 401; throw err;
-  }
-
-  let adminRow = null;
-  for (const row of active) {
-    const ok = await bcrypt.compare(String(adminPassword), row.password_hash);
-    if (ok) { adminRow = row; break; }
-  }
-  if (!adminRow) {
-    const err = new Error('Invalid credentials'); err.status = 401; throw err;
-  }
-  assertDeviceEnrollmentAdmin(adminRow);
+export async function listStationsForEnroll({ adminUsername, adminPassword, adminPin, deviceToken }) {
+  const adminRow = await resolveEnrollAdmin({ adminUsername, adminPassword, adminPin, deviceToken });
 
   const companyId = Number(adminRow.company_id);
   const { rows: stations } = await pool.query(
@@ -180,6 +185,7 @@ export async function listStationsForEnroll({ adminUsername, adminPassword, devi
 
   return {
     companyId,
+    companyName: adminRow.company_name ?? null,
     stations: stations.map((s) => ({
       stationId:   Number(s.station_id),
       stationName: s.station_name,
@@ -264,17 +270,22 @@ export async function loginWithPin({ pin, companyId, staffId, deviceToken }) {
   // Counter number comes from the enrolled station, so each station posts sales
   // under its own counter_no (ERP sales list / counter close group by it).
   const { rows: stnRows } = await pool.query(
-    `SELECT counter_no FROM core.station_master
-     WHERE company_id = $1 AND station_id = $2 AND is_deleted = FALSE LIMIT 1`,
+    `SELECT sm.counter_no, sm.station_name, bm.branch_name
+     FROM core.station_master sm
+     LEFT JOIN core.branch_master bm ON bm.branch_id = sm.branch_id AND bm.company_id = sm.company_id
+     WHERE sm.company_id = $1 AND sm.station_id = $2 AND sm.is_deleted = FALSE LIMIT 1`,
     [cid, stationId]
   );
   const counterNo = Number(stnRows[0]?.counter_no ?? enrollment.counter_no ?? 1);
+  // The terminal's own counter — login screen shows it (session.company is the cashier's branch).
+  const station = { stationId, counterNo, stationName: stnRows[0]?.station_name ?? null, branchName: stnRows[0]?.branch_name ?? null };
 
   // jti binds this login to active_session.session_id (one terminal per staff).
   const sessionId = randomUUID();
   const buildTokens = async (row) => {
     const tokens = await buildTokensForPOSDevice(row, stationId, sessionId);
     tokens.session.counterNo = counterNo;
+    tokens.session.station = station;
     return { ...tokens, sessionId, deviceToken: token, stationId };
   };
 

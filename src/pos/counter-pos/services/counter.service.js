@@ -1,5 +1,7 @@
 import { pool, withTransaction } from '../../../config/db.js';
 import * as repo from '../repositories/counter.repository.js';
+import { updateModuleParameters } from '../../../core/services/systemParameter.service.js';
+import { pickReceiptSettings } from '../../../backoffice/services/appParameter.service.js';
 
 function parseBoolFlag(v) {
   if (v === true || v === 1) return true;
@@ -47,6 +49,7 @@ async function buildSummary(ctx) {
   const totalRefund  = Number(sales.total_refund);
   const totalRoundOff = Number(sales.total_round_off);
   const totalTax     = Number(sales.total_tax);
+  const totalRefundTax = Number(sales.total_refund_tax ?? 0);
   const grossAmount  = Number(sales.gross_amount);
   const totalTip     = Number(sales.total_tip ?? 0);
   const totalCashTip = Number(sales.total_cash_tip ?? 0);
@@ -90,6 +93,7 @@ async function buildSummary(ctx) {
     totalRefund,
     totalRoundOff,
     totalTax,
+    totalRefundTax,
     totalTip,
     totalCashTip,
     totalCardTip,
@@ -150,7 +154,25 @@ export async function getSummary(authStaff, query) {
 }
 
 /**
- * POST /counter/close  { counterNo, collectedCash, reportType? }
+ * Notes counted at close → [{ value, count }] (counted notes only, biggest first), or null when nothing counted.
+ * Optional: a cashier may type the collected amount instead, so it is not checked against collectedCash.
+ */
+export function parseCashDenoms(raw) {
+  if (raw == null) return null;
+  const bad = (msg) => { const e = new Error(`cashDenoms: ${msg}`); e.status = 400; return e; };
+  if (!Array.isArray(raw) || raw.length > 30) throw bad('expected a list of up to 30 notes');
+  const list = raw.map((d) => {
+    const value = Math.round(Number(d?.value) * 1000) / 1000;
+    const count = Number(d?.count);
+    if (!(value > 0 && value <= 100000)) throw bad(`invalid note value ${d?.value}`);
+    if (!Number.isInteger(count) || count < 0 || count > 999999) throw bad(`invalid count for ${value}`);
+    return { value, count };
+  }).filter((d) => d.count > 0).sort((a, b) => b.value - a.value);
+  return list.length ? list : null;
+}
+
+/**
+ * POST /counter/close  { counterNo, collectedCash, collectedCard?, cashDenoms?, reportType? }
  * X Report: saves a snapshot record, no sales update.
  * Z Report: saves record + marks all pending sales/cash-in-out as closed.
  */
@@ -162,10 +184,16 @@ export async function closeCounter(authStaff, body) {
   if (reportType !== 'X' && reportType !== 'Z') {
     const e = new Error('reportType must be X or Z'); e.status = 400; throw e;
   }
+  const cashDenoms = parseCashDenoms(body.cashDenoms);
 
   // Always re-fetch totals from DB — never trust frontend numbers
   const summary = await buildSummary(ctx);
   const cashDifference = collectedCash - summary.cashToBeCollected;
+  // Card machine batch total = card sales + card tips + credit received by card
+  const collectedCard = Number(body.collectedCard ?? 0);
+  const cardToBeCollected = summary.totalCard + summary.totalCardTip + summary.creditReceiptCard;
+  const cardDifference = collectedCard - cardToBeCollected;
+  const card = { cardToBeCollected, collectedCard, cardDifference };
 
   const closeData = {
     ...ctx,
@@ -177,7 +205,7 @@ export async function closeCounter(authStaff, body) {
 
   if (reportType === 'X') {
     // X Report — read-only snapshot, nothing saved to DB
-    return { reportType: 'X', ...summary, collectedCash, cashDifference };
+    return { reportType: 'X', ...summary, collectedCash, cashDifference, ...card };
   }
 
   // Z Report — full close inside a transaction
@@ -185,6 +213,9 @@ export async function closeCounter(authStaff, body) {
     const seq = await repo.getNextCloseSeq(client, ctx.companyId);
     const closeNo = `Z-C${ctx.counterNo}-${String(seq).padStart(4, '0')}`;
     const { id } = await repo.insertCounterClose(client, { ...closeData, closeNo });
+    await repo.saveCloseCard(client, { companyId: ctx.companyId, closeId: id, ...card });
+    await repo.saveCloseRefundTax(client, { companyId: ctx.companyId, closeId: id, totalRefundTax: summary.totalRefundTax });
+    if (cashDenoms) await repo.saveCloseDenoms(client, { companyId: ctx.companyId, closeId: id, cashDenoms });
     const billsClosed = await repo.markSalesAsClosed(client, { ...ctx, closeId: id });
     await repo.markCashInOutAsClosed(client, { ...ctx, closeId: id });
     await repo.markCreditReceiptsAsClosed(client, { ...ctx, closeId: id });
@@ -194,7 +225,7 @@ export async function closeCounter(authStaff, body) {
 
   return {
     closeId, closeNo, reportType: 'Z', billsClosed,
-    ...summary, collectedCash, cashDifference,
+    ...summary, collectedCash, cashDifference, ...card,
   };
 }
 
@@ -306,6 +337,8 @@ function resolveCreditReceipts(r) {
 
 function mapCloseRow(r) {
   const receipts = resolveCreditReceipts(r);
+  // NULL = closed before migration 141 (card not counted).
+  const cardDifference = r.card_difference != null ? Number(r.card_difference) : null;
   return {
     closeId:           Number(r.id),
     closeNo:           r.close_no ?? null,
@@ -320,12 +353,17 @@ function mapCloseRow(r) {
     totalRefund:       Number(r.total_refund ?? 0),
     totalRoundOff:     Number(r.total_round_off ?? 0),
     totalTax:          Number(r.total_tax ?? 0),
+    totalRefundTax:    Number(r.total_refund_tax ?? 0),
     grossAmount:       Number(r.gross_amount),
     cashIn:            Number(r.cash_in ?? 0),
     cashOut:           Number(r.cash_out ?? 0),
     cashToBeCollected: Number(r.cash_to_be_collected),
     collectedCash:     Number(r.collected_cash),
     cashDifference:    Number(r.cash_difference),
+    cardToBeCollected: r.card_to_be_collected != null ? Number(r.card_to_be_collected) : null,
+    collectedCard:     r.collected_card != null ? Number(r.collected_card) : null,
+    cardDifference,
+    netDifference:     Number(r.cash_difference) + (cardDifference ?? 0),
     billCount:         Number(r.bill_count),
     startBillNo:       r.start_bill_no != null ? Number(r.start_bill_no) : null,
     endBillNo:         r.end_bill_no != null ? Number(r.end_bill_no) : null,
@@ -406,7 +444,8 @@ export async function listCounterClosesAdmin(authStaff, query = {}) {
   }
   const rows = await repo.listClosesAdmin(pool, {
     companyId,
-    stationId: optNum(query.stationId ?? query.branchId),
+    branchId:  optNum(query.branchId),
+    stationId: optNum(query.stationId),
     counterNo: optNum(query.counterNo),
     staffId:   optNum(query.staffId),
     dateFrom:  query.dateFrom || today,
@@ -415,7 +454,8 @@ export async function listCounterClosesAdmin(authStaff, query = {}) {
     reportType: query.reportType ? String(query.reportType).toUpperCase().slice(0, 1) : null,
     limit: query.limit,
   });
-  return rows.map(mapAdminCloseRow);
+  const tenders = groupTenders(await repo.getTenderTotalsForCloses(pool, { companyId, closes: rows }));
+  return rows.map((r) => mapAdminCloseRow(r, tenders.get(String(r.id))));
 }
 
 /** ERP admin — GET /api/counter-closes/:closeId */
@@ -429,10 +469,11 @@ export async function getCounterCloseAdmin(authStaff, closeId) {
   if (!record) {
     const e = new Error('Counter close record not found'); e.status = 404; throw e;
   }
-  const [receipts, cashInOutRows, staffRows] = await Promise.all([
+  const [receipts, cashInOutRows, staffRows, tenderRows] = await Promise.all([
     repo.getCreditReceiptTotalsForClose(pool, companyId, cid),
     repo.getCashInOutByCloseId(pool, { companyId, closeId: cid }),
     repo.getStaffBreakdownForClose(pool, { companyId, closeId: cid }),
+    repo.getTenderTotalsForCloses(pool, { companyId, closes: [record] }),
   ]);
   return {
     ...mapAdminCloseRow({
@@ -440,20 +481,50 @@ export async function getCounterCloseAdmin(authStaff, closeId) {
       linked_receipt_cash:  receipts.receipt_cash,
       linked_receipt_card:  receipts.receipt_card,
       linked_receipt_count: receipts.receipt_count,
-    }),
+    }, groupTenders(tenderRows).get(String(cid))),
     staffSales: mapStaffSalesRows(staffRows),
     cashInOutList: cashInOutRows.map(mapCashInOutRow),
   };
 }
 
+/** close_id → [{ payMode, billCount, amount, returnBills }] (returnBills is per close, same on every row) */
+function groupTenders(rows) {
+  const map = new Map();
+  for (const r of rows ?? []) {
+    const key = String(r.close_id);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push({
+      payMode: r.pay_mode, billCount: Number(r.bill_count), amount: Number(r.amount), returnBills: Number(r.return_bills ?? 0),
+    });
+  }
+  return map;
+}
+
+const NON_OTHER_MODES = new Set(['CASH', 'CARD', 'CREDIT', 'ONLINE', 'COMPLIMENT']);
+
 /** Close row in the shape the ERP Counter Close List / Edit pages read. */
-function mapAdminCloseRow(r) {
+function mapAdminCloseRow(r, tenders = []) {
   const base = mapCloseRow(r);
+  const sumOf = (list) => list.reduce((n, t) => n + t.amount, 0);
+  const otherPayments = tenders.filter((t) => !NON_OTHER_MODES.has(t.payMode));
   return {
     ...base,
+    // Counter/salon closes stored online inside total_card; split it out when the bills are found.
+    totalCard:     tenders.length ? sumOf(tenders.filter((t) => t.payMode === 'CARD')) : base.totalCard,
+    totalOnline:   sumOf(tenders.filter((t) => t.payMode === 'ONLINE')),
+    totalOther:    sumOf(otherPayments),
+    otherPayments,
+    tenders,
     stationId:     r.station_id != null ? Number(r.station_id) : null,
     branchId:      r.branch_id != null ? Number(r.branch_id) : null,
+    // Counter = the POS station's name; counter_no is 1 on every station without a number set.
+    counterName:   r.station_name || `Counter ${r.counter_no}`,
+    locationBranchId: r.location_branch_id != null ? Number(r.location_branch_id) : null,
+    locationName:  r.location_name ?? null,
     receiptAmount: base.creditReceiptCash + base.creditReceiptCard,
+    // null = notes not counted at close (typed amount, restaurant close, or before migration 145)
+    cashDenoms:    Array.isArray(r.cash_denoms) ? r.cash_denoms.map((d) => ({ value: Number(d.value), count: Number(d.count) })) : null,
+    returnBillCount: tenders[0]?.returnBills ?? 0,
     remarks:       r.remarks ?? null,
     postStatus:    r.post_status ?? 'NOT POSTED',
     // Edit / post / unpost to accounts are not implemented server-side yet.
@@ -461,4 +532,68 @@ function mapAdminCloseRow(r) {
     canPost: false,
     canUnpost: false,
   };
+}
+
+// Header / footer lines + images (Counter-pos src/lib/receiptBlocks.js), drawn by the till at print time.
+// Image blocks end up on a print canvas / Android bitmap decoder: PNG/JPEG data URLs only.
+const RECEIPT_IMAGE_RE = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+=*$/;
+const RECEIPT_IMAGE_MAX = 250000;  // one uploaded image inside the blocks (≈ 180 KB)
+const RECEIPT_BLOCKS_MAX = 600000; // whole blocks JSON for one section
+
+const isReceiptImage = (s, max) => typeof s === 'string' && s.length <= max && RECEIPT_IMAGE_RE.test(s);
+
+function validBlock(b) {
+  if (b?.type === 'text') return typeof b.text === 'string' && b.text.length <= 80;
+  return b?.type === 'image' && isReceiptImage(b.src, RECEIPT_IMAGE_MAX);
+}
+
+/** Error message for a bad receipt value, or null. */
+function receiptValueError(key, value) {
+  const s = String(value ?? '');
+  if (key.startsWith('heading')) return s.length > 60 ? 'Header / footer lines are limited to 60 characters' : null;
+  if (!s) return null;
+  if (key === 'receipt_bill_layout') {
+    // Shape / ranges are enforced by the till when it reads this (posSettings.parseBillLayout).
+    let v;
+    try { v = JSON.parse(s); } catch { return 'Bill layout is not valid'; }
+    return s.length <= 4000 && v && typeof v === 'object' && !Array.isArray(v) ? null : 'Bill layout is not valid';
+  }
+  if (key.endsWith('_blocks')) {
+    if (s.length > RECEIPT_BLOCKS_MAX) return 'Header / footer has too many large images';
+    let list;
+    try { list = JSON.parse(s); } catch { return 'Header / footer blocks are not valid'; }
+    return Array.isArray(list) && list.length <= 10 && list.every(validBlock) ? null : 'Header / footer blocks are not valid';
+  }
+  return null;
+}
+
+/**
+ * Control Panel → bill receipt layout (POS parameters, company-wide).
+ * Only receipt keys are written; anything else in the body is dropped.
+ */
+export async function saveReceiptSettings(authStaff, body) {
+  const patch = pickReceiptSettings(body);
+  if (!Object.keys(patch).length) {
+    const err = new Error('No receipt settings to save');
+    err.status = 400;
+    throw err;
+  }
+  const copies = Number(patch.receipt_copies ?? 1);
+  if (!Number.isInteger(copies) || copies < 1 || copies > 10) {
+    const err = new Error('Bill print copies must be between 1 and 10');
+    err.status = 400;
+    throw err;
+  }
+  for (const [k, v] of Object.entries(patch)) {
+    const message = receiptValueError(k, v);
+    if (message) {
+      const err = new Error(message);
+      err.status = 400;
+      throw err;
+    }
+  }
+  const result = await updateModuleParameters(
+    pool, Number(authStaff.company_id), 'POS', patch, String(authStaff.staff_id ?? 'pos'),
+  );
+  return { receiptSettings: pickReceiptSettings(result.parameters), ignored: result.ignored };
 }

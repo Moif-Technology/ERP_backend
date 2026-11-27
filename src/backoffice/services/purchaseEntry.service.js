@@ -22,6 +22,7 @@ import { computePurchaseAmounts, resolveHeaderDiscountFromBody } from '../lib/pu
 import { auditStaffId } from '../../pos/restaurant-pos/lib/staffAudit.js';
 import { auditUserName } from '../../shared/lib/auditUser.js';
 import { parsePaymentMode, canPaySupplierNow } from '../../shared/lib/paymentMode.js';
+import { getCompanyDecimals, roundTo } from '../../utils/money.js';
 
 function staffIdForStockLog(authStaff) {
   const n = Number(authStaff?.staff_id ?? authStaff?.id);
@@ -362,9 +363,10 @@ export async function createPurchase(pool, body, authStaff) {
     throw err;
   }
 
+  const dp = await getCompanyDecimals(pool, companyId);
   const {
     normalized, sumLineTotal, sumSub, sumTax, netClient, invoiceAmount, headerDisc, roundOff,
-  } = normalizePurchaseInput(body);
+  } = normalizePurchaseInput(body, dp);
 
   const paymentModeLabel = str(body.paymentMode, 50) || 'CASH';
   const paymentNow = Boolean(body.paymentNow);
@@ -522,20 +524,20 @@ export async function createPurchase(pool, body, authStaff) {
     purchaseVoucherMasterId = acct.purchaseVoucherMasterId;
     if (acct.warnings?.length) warnings.push(...acct.warnings);
 
-    const supplierOs = round2(num(acct.outstandingBalance, netClient));
+    const supplierOs = roundTo(num(acct.outstandingBalance, netClient), dp);
     await patchPurchaseOutstandingBalance(client, companyId, purchaseId, branchId, supplierOs);
 
     return {
       purchaseId,
       branchId,
       purchaseNo: String(purchaseNo),
-      invoiceAmount: invoiceAmount.toFixed(2),
-      netAmount: netClient.toFixed(2),
+      invoiceAmount: invoiceAmount.toFixed(dp),
+      netAmount: netClient.toFixed(dp),
       lineCount: normalized.length,
       supplierInvoiceNo,
       paymentMode: paymentModeLabel,
       paymentNow: paySupplierNow,
-      outstandingBalance: supplierOs.toFixed(2),
+      outstandingBalance: supplierOs.toFixed(dp),
       purchaseVoucherMasterId,
       paymentVoucherMasterId: null,
       accountsPosted: purchaseVoucherMasterId != null,
@@ -546,7 +548,8 @@ export async function createPurchase(pool, body, authStaff) {
   });
 }
 
-function normalizePurchaseInput(body) {
+function normalizePurchaseInput(body, dp = 2) {
+  const round = (v) => roundTo(v, dp);
   const lines = Array.isArray(body.lines) ? body.lines : [];
   if (!lines.length) {
     const err = new Error('At least one line is required');
@@ -578,14 +581,14 @@ function normalizePurchaseInput(body) {
     const focQty = Math.max(0, num(L.focQty, 0));
     const unitCostRaw = num(L.unitCost ?? L.actualCost, 0);
     const sell = num(L.sellingPrice ?? L.unitPrice, 0);
-    const unitCost = round2(unitCostRaw > 0 ? unitCostRaw : sell);
+    const unitCost = round(unitCostRaw > 0 ? unitCostRaw : sell);
 
     const discPct = round2(num(L.discPct ?? L.discountPercentage, 0));
-    const disc = round2(num(L.discAmt ?? L.discountAmount ?? L.itemDiscount, 0));
-    const subL = round2(num(L.subTotal ?? L.subtotalAmount, 0));
-    const tax1 = round2(num(L.vatAmt ?? L.taxAmt ?? L.inputTax1Amount, 0));
+    const disc = round(num(L.discAmt ?? L.discountAmount ?? L.itemDiscount, 0));
+    const subL = round(num(L.subTotal ?? L.subtotalAmount, 0));
+    const tax1 = round(num(L.vatAmt ?? L.taxAmt ?? L.inputTax1Amount, 0));
     const r1 = round2(num(L.vatPct ?? L.taxPercent ?? L.inputTax1Rate, 0));
-    const lt = round2(num(L.total ?? L.lineTotal, subL + tax1));
+    const lt = round(num(L.total ?? L.lineTotal, subL + tax1));
 
     sumLineTotal += lt;
     sumSub += subL;
@@ -608,16 +611,16 @@ function normalizePurchaseInput(body) {
     });
   }
 
-  sumLineTotal = round2(sumLineTotal);
-  sumSub = round2(sumSub);
-  sumTax = round2(sumTax);
+  sumLineTotal = round(sumLineTotal);
+  sumSub = round(sumSub);
+  sumTax = round(sumTax);
 
-  const roundOff = round2(num(body.roundOffAdjustment ?? body.roundOff, 0));
-  const { headerDiscAmt, headerDiscPct, headerDisc } = resolveHeaderDiscountFromBody(body, sumSub);
-  const amounts = computePurchaseAmounts(normalized, { headerDiscAmt, headerDiscPct, roundOff });
+  const roundOff = round(num(body.roundOffAdjustment ?? body.roundOff, 0));
+  const { headerDiscAmt, headerDiscPct, headerDisc } = resolveHeaderDiscountFromBody(body, sumSub, dp);
+  const amounts = computePurchaseAmounts(normalized, { headerDiscAmt, headerDiscPct, roundOff, dp });
 
   const netExpected = amounts.net;
-  const netClient = round2(num(body.netAmount, netExpected));
+  const netClient = round(num(body.netAmount, netExpected));
   if (Math.abs(netClient - netExpected) > 0.05) {
     const err = new Error(
       `Net amount does not match line totals (expected ${netExpected.toFixed(2)}, got ${netClient.toFixed(2)})`,
@@ -631,7 +634,7 @@ function normalizePurchaseInput(body) {
     throw err;
   }
 
-  const invoiceAmount = round2(num(body.invoiceAmount, netClient));
+  const invoiceAmount = round(num(body.invoiceAmount, netClient));
   if (invoiceAmount <= 0) {
     const err = new Error('invoiceAmount must be > 0');
     err.status = 400;
@@ -767,8 +770,8 @@ function resolvePurchaseExemptDrLedger(purchaseDrTaxableId, purchaseDrExemptId, 
   return purchaseDrTaxableId;
 }
 
-function resolvePurchaseSupplierCredit(invoiceAmount, amtTaxable, amtExempt, sumTax, headerDisc, roundOff, warnings) {
-  const computed = round2(amtTaxable + amtExempt + sumTax - headerDisc + roundOff);
+function resolvePurchaseSupplierCredit(invoiceAmount, amtTaxable, amtExempt, sumTax, headerDisc, roundOff, warnings, dp = 2) {
+  const computed = roundTo(amtTaxable + amtExempt + sumTax - headerDisc + roundOff, dp);
   if (Math.abs(invoiceAmount - computed) > 0.05) {
     warnings.push(
       `Invoice amount ${invoiceAmount.toFixed(2)} differs from line totals ${computed.toFixed(2)} — supplier credit uses ${computed.toFixed(2)}.`,
@@ -783,21 +786,21 @@ async function patchPurchaseOutstandingBalance(client, companyId, purchaseId, br
     `UPDATE ops.purchase_master
      SET outstanding_balance = $4, modified_at = NOW()
      WHERE company_id = $1 AND purchase_id = $2 AND branch_id = $3`,
-    [companyId, purchaseId, branchId, round2(outstandingBalance)],
+    [companyId, purchaseId, branchId, roundTo(outstandingBalance, await getCompanyDecimals(client, companyId))],
   );
 }
 
-function supplierOutstandingFromVoucher(mappedPurchase, fallback = null) {
+function supplierOutstandingFromVoucher(mappedPurchase, fallback = null, dp = 2) {
   if (!mappedPurchase?.lines?.length) {
-    return fallback != null ? round2(fallback) : null;
+    return fallback != null ? roundTo(fallback, dp) : null;
   }
   const withOs = mappedPurchase.lines.filter(
     (l) => num(l.creditAmount, 0) > 0 && num(l.outstandingBalance, 0) > 0,
   );
   if (withOs.length > 0) {
-    return round2(withOs.reduce((s, l) => s + num(l.outstandingBalance, 0), 0));
+    return roundTo(withOs.reduce((s, l) => s + num(l.outstandingBalance, 0), 0), dp);
   }
-  return fallback != null ? round2(fallback) : 0;
+  return fallback != null ? roundTo(fallback, dp) : 0;
 }
 
 async function enrichVoucherLinesWithAccountHeads(db, companyId, lines) {
@@ -828,11 +831,12 @@ async function resolvePurchaseVoucherLinePlan(client, companyId, branchId, {
   const supplierLedgerId = await partyLedgerService.ensureSupplierLedgerForId(
     client, companyId, branchId, supplierId,
   );
-  const { taxable: amtTaxable, exempt: amtExempt } = splitTaxableSubtotals(normalized);
-  const baseSub = round2(normalized.reduce((s, L) => s + round2(L.subtotalAmount || 0), 0));
-  const { headerDiscAmt, headerDiscPct } = resolveHeaderDiscountFromBody(body, baseSub);
-  const roundOff = round2(num(body.roundOffAdjustment, 0));
-  const amounts = computePurchaseAmounts(normalized, { headerDiscAmt, headerDiscPct, roundOff });
+  const dp = await getCompanyDecimals(client, companyId);
+  const { taxable: amtTaxable, exempt: amtExempt } = splitTaxableSubtotals(normalized, dp);
+  const baseSub = roundTo(normalized.reduce((s, L) => s + roundTo(L.subtotalAmount || 0, dp), 0), dp);
+  const { headerDiscAmt, headerDiscPct } = resolveHeaderDiscountFromBody(body, baseSub, dp);
+  const roundOff = roundTo(num(body.roundOffAdjustment, 0), dp);
+  const amounts = computePurchaseAmounts(normalized, { headerDiscAmt, headerDiscPct, roundOff, dp });
   const adjSumTax = amounts.sumTax;
   const headerDisc = amounts.headerDisc;
   const purchaseDrTaxableId = await resolvePurchaseDrLedger(client, companyId, branchId, paymentModeLabel, { taxable: true });
@@ -867,7 +871,7 @@ async function resolvePurchaseVoucherLinePlan(client, companyId, branchId, {
     if (!accountId || amount <= 0) return;
     lines.push({
       accountId,
-      debitAmount: round2(amount),
+      debitAmount: roundTo(amount, dp),
       creditAmount: 0,
       outstandingBalance: 0,
       narration,
@@ -878,8 +882,8 @@ async function resolvePurchaseVoucherLinePlan(client, companyId, branchId, {
     lines.push({
       accountId,
       debitAmount: 0,
-      creditAmount: round2(amount),
-      outstandingBalance: round2(outstanding),
+      creditAmount: roundTo(amount, dp),
+      outstandingBalance: roundTo(outstanding, dp),
       narration,
     });
   };
@@ -911,7 +915,7 @@ async function resolvePurchaseVoucherLinePlan(client, companyId, branchId, {
   }
 
   const supplierCredit = resolvePurchaseSupplierCredit(
-    invoiceAmount, amtTaxable, amtExempt, adjSumTax, headerDisc, roundOff, warnings,
+    invoiceAmount, amtTaxable, amtExempt, adjSumTax, headerDisc, roundOff, warnings, dp,
   );
   pushCr(supplierLedgerId, supplierCredit, `PUR: ${purchaseNo}`, supplierCredit);
 
@@ -1149,6 +1153,7 @@ async function syncPurchaseAccountsVoucher(client, companyId, branchId, purchase
     discountAmount: num(existing.discount_amount, 0),
     roundOffAdjustment: num(existing.round_off_adjustment, 0),
   };
+  const dp = await getCompanyDecimals(client, companyId);
 
   const acct = await writePurchaseAccounting(client, {
     companyId,
@@ -1159,8 +1164,8 @@ async function syncPurchaseAccountsVoucher(client, companyId, branchId, purchase
     supplierId: Math.trunc(num(existing.supplier_id, 0)),
     normalized,
     body,
-    invoiceAmount: round2(num(existing.invoice_amount, 0)),
-    sumTax: round2(num(existing.input_tax_1_amount, 0)),
+    invoiceAmount: roundTo(num(existing.invoice_amount, 0), dp),
+    sumTax: roundTo(num(existing.input_tax_1_amount, 0), dp),
     auditBy,
     existingVoucherMasterId: purchaseVoucher?.master?.voucher_master_id
       ? Number(purchaseVoucher.master.voucher_master_id)
@@ -1181,8 +1186,9 @@ async function rebuildPurchaseVoucherIfMissing(client, {
   const purchaseNo = String(existing.purchase_no);
   const purchaseDate = existing.purchase_date ? new Date(existing.purchase_date) : new Date();
   const supplierId = Math.trunc(num(existing.supplier_id, 0));
-  const invoiceAmount = round2(num(existing.invoice_amount, 0));
-  const sumTax = round2(num(existing.input_tax_1_amount, 0));
+  const dp = await getCompanyDecimals(client, companyId);
+  const invoiceAmount = roundTo(num(existing.invoice_amount, 0), dp);
+  const sumTax = roundTo(num(existing.input_tax_1_amount, 0), dp);
   const normalized = await loadPurchaseLinesForAccounting(client, companyId, purchaseId);
   if (!normalized.length) {
     const err = new Error('Purchase has no lines — cannot create accounts voucher');
@@ -1286,7 +1292,8 @@ export async function updatePurchase(pool, body, authStaff, purchaseIdParam) {
     throw err;
   }
 
-  const { normalized, sumSub, sumTax, netClient, invoiceAmount, headerDisc, roundOff } = normalizePurchaseInput(body);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const { normalized, sumSub, sumTax, netClient, invoiceAmount, headerDisc, roundOff } = normalizePurchaseInput(body, dp);
 
   const paymentModeLabel = str(body.paymentMode, 50) || 'CASH';
   const paymentNow = Boolean(body.paymentNow);
@@ -1381,7 +1388,7 @@ export async function updatePurchase(pool, body, authStaff, purchaseIdParam) {
     });
     const purchaseVoucherMasterId = acct.purchaseVoucherMasterId;
     const acctWarnings = acct.warnings || [];
-    const supplierOs = round2(num(acct.outstandingBalance, netClient));
+    const supplierOs = roundTo(num(acct.outstandingBalance, netClient), dp);
     await patchPurchaseOutstandingBalance(client, companyId, purchaseId, branchId, supplierOs);
 
     const warnings = [...stockWarnings, ...acctWarnings].filter(Boolean);
@@ -1389,13 +1396,13 @@ export async function updatePurchase(pool, body, authStaff, purchaseIdParam) {
       purchaseId,
       branchId,
       purchaseNo,
-      invoiceAmount: invoiceAmount.toFixed(2),
-      netAmount: netClient.toFixed(2),
+      invoiceAmount: invoiceAmount.toFixed(dp),
+      netAmount: netClient.toFixed(dp),
       lineCount: normalized.length,
       supplierInvoiceNo,
       paymentMode: paymentModeLabel,
       paymentNow: paySupplierNow,
-      outstandingBalance: supplierOs.toFixed(2),
+      outstandingBalance: supplierOs.toFixed(dp),
       purchaseVoucherMasterId,
       paymentVoucherMasterId: null,
       accountsPosted: purchaseVoucherMasterId != null,
@@ -1434,7 +1441,8 @@ export async function postPurchase(pool, authStaff, purchaseIdParam, query, body
   const paymentNow = Boolean(body.paymentNow);
   const paySupplierNow = canPaySupplierNow(paymentModeLabel, paymentNow);
   const paymentLedgerAccountId = nullableLong(body.paymentLedgerAccountId);
-  const invoiceAmount = round2(num(existing.invoice_amount, 0));
+  const dp = await getCompanyDecimals(pool, companyId);
+  const invoiceAmount = roundTo(num(existing.invoice_amount, 0), dp);
   const purchaseNo = String(existing.purchase_no);
   const purchaseDate = existing.purchase_date ? new Date(existing.purchase_date) : new Date();
   const supplierId = Math.trunc(num(existing.supplier_id, 0));
@@ -1508,7 +1516,7 @@ export async function postPurchase(pool, authStaff, purchaseIdParam, query, body
       purchaseNo,
       purchasePosted: true,
       paymentPosted: false,
-      outstandingBalance: round2(num(existing.outstanding_balance, invoiceAmount)).toFixed(2),
+      outstandingBalance: roundTo(num(existing.outstanding_balance, invoiceAmount), dp).toFixed(dp),
       voucherMasterId: Number(purchaseVoucher.master.voucher_master_id),
       message: 'Purchase already posted',
     };
@@ -1519,7 +1527,7 @@ export async function postPurchase(pool, authStaff, purchaseIdParam, query, body
     let paymentVoucherMasterId = existingPaymentVoucher?.master?.post_status === 'POSTED'
       ? Number(existingPaymentVoucher.master.voucher_master_id)
       : null;
-    let outstandingBalance = round2(num(existing.outstanding_balance, invoiceAmount));
+    let outstandingBalance = roundTo(num(existing.outstanding_balance, invoiceAmount), dp);
     const warnings = [];
 
     if (purchaseVoucher.master.post_status !== 'POSTED') {
@@ -1578,7 +1586,7 @@ export async function postPurchase(pool, authStaff, purchaseIdParam, query, body
       purchasePosted: true,
       paymentPosted: paymentVoucherMasterId != null,
       paymentNow: paySupplierNow,
-      outstandingBalance: outstandingBalance.toFixed(2),
+      outstandingBalance: outstandingBalance.toFixed(dp),
       voucherMasterId,
       paymentVoucherMasterId,
       warnings: warnings.length ? warnings : undefined,
@@ -1639,7 +1647,8 @@ export async function unpostPurchase(pool, authStaff, purchaseIdParam, query) {
   }
 
   const purchaseNo = String(existing.purchase_no);
-  const invoiceAmount = round2(num(existing.invoice_amount, 0));
+  const dp = await getCompanyDecimals(pool, companyId);
+  const invoiceAmount = roundTo(num(existing.invoice_amount, 0), dp);
   const voucherMasterId = purchaseVoucher?.master?.voucher_master_id
     ? Number(purchaseVoucher.master.voucher_master_id)
     : null;
@@ -1652,7 +1661,7 @@ export async function unpostPurchase(pool, authStaff, purchaseIdParam, query) {
 
     await purchaseEntryRepo.updatePurchasePostStatus(client, companyId, purchaseId, branchId, 'DRAFT');
 
-    const outstandingBalance = round2(num(existing.outstanding_balance, invoiceAmount));
+    const outstandingBalance = roundTo(num(existing.outstanding_balance, invoiceAmount), dp);
     const restoredOs = outstandingBalance > 0 ? outstandingBalance : invoiceAmount;
     if (restoredOs > 0 && outstandingBalance <= 0) {
       await client.query(
@@ -1671,7 +1680,7 @@ export async function unpostPurchase(pool, authStaff, purchaseIdParam, query) {
       purchaseNo,
       purchasePosted: false,
       paymentPosted: false,
-      outstandingBalance: (restoredOs > 0 ? restoredOs : outstandingBalance).toFixed(2),
+      outstandingBalance: (restoredOs > 0 ? restoredOs : outstandingBalance).toFixed(dp),
       voucherMasterId,
       unposted: true,
     };
@@ -1863,7 +1872,8 @@ export async function getPurchaseAccounts(pool, authStaff, purchaseId, query) {
   const mappedPayment = paymentVouchers[0] ?? null;
 
   let outstandingBalance = num(masterRow.outstanding_balance, num(masterRow.invoice_amount, 0));
-  const fromVoucher = supplierOutstandingFromVoucher(mappedPurchase, null);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const fromVoucher = supplierOutstandingFromVoucher(mappedPurchase, null, dp);
   if (fromVoucher != null) {
     outstandingBalance = fromVoucher;
   }
@@ -1875,7 +1885,7 @@ export async function getPurchaseAccounts(pool, authStaff, purchaseId, query) {
     supplierInvoiceNo: masterRow.supplier_invoice_no ?? null,
     invoiceAmount: masterRow.invoice_amount != null ? String(masterRow.invoice_amount) : '0',
     paymentMode: masterRow.payment_mode ?? null,
-    outstandingBalance: outstandingBalance.toFixed(2),
+    outstandingBalance: outstandingBalance.toFixed(dp),
     paymentDone: paymentVouchers.some((p) => p.postStatus === 'POSTED'),
     purchasePosted: mappedPurchase != null && mappedPurchase.postStatus === 'POSTED',
     purchaseVoucher: mappedPurchase,
@@ -1955,7 +1965,8 @@ export async function previewPurchaseAccounts(pool, authStaff, purchaseIdParam, 
     return getPurchaseAccounts(pool, authStaff, purchaseId, query);
   }
 
-  const { normalized, sumTax, invoiceAmount } = normalizePurchaseInput(body);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const { normalized, sumTax, invoiceAmount } = normalizePurchaseInput(body, dp);
   const paymentModeLabel = str(body.paymentMode ?? existing.payment_mode, 50) || 'CASH';
   const purchaseNo = String(existing.purchase_no);
   const supplierId = Math.trunc(num(body.supplierId, existing.supplier_id));
@@ -1978,8 +1989,8 @@ export async function previewPurchaseAccounts(pool, authStaff, purchaseIdParam, 
     branchId,
     purchaseNo,
     preview: true,
-    invoiceAmount: invoiceAmount.toFixed(2),
-    outstandingBalance: round2(supplierCredit).toFixed(2),
+    invoiceAmount: invoiceAmount.toFixed(dp),
+    outstandingBalance: roundTo(supplierCredit, dp).toFixed(dp),
     paymentDone: false,
     purchasePosted: false,
     accountsPosted: enrichedLines.length > 0,

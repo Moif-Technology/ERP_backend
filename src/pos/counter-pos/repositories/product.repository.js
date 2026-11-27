@@ -1,6 +1,7 @@
 /**
- * Counter-POS product lookups — self-contained, no imports from shared repos.
+ * Counter-POS product lookups.
  */
+import { ensureInventoryRow } from '../../../backoffice/repositories/stockTransfer.repository.js';
 
 function mapProduct(row) {
   return {
@@ -24,21 +25,21 @@ function mapProduct(row) {
   };
 }
 
-export async function searchProduct(pool, companyId, branchId, { barcode = null, productCode = null }) {
-  const params = [companyId, branchId];
-  let filterSql = '';
+const PRODUCT_COLS = `m.product_id, m.product_code, m.barcode, m.product_name, m.short_name,
+            m.description_arabic, m.unit_name, m.group_id, m.subgroup_id, m.stock_type`;
 
-  if (barcode != null && String(barcode).trim() !== '') {
-    params.push(String(barcode).trim());
-    filterSql = `AND m.barcode = $${params.length}`;
-  } else if (productCode != null && String(productCode).trim() !== '') {
-    params.push(String(productCode).trim().toLowerCase());
-    filterSql = `AND LOWER(m.product_code) = $${params.length}`;
-  }
-
-  const { rows } = await pool.query(
-    `SELECT m.product_id, m.product_code, m.barcode, m.product_name, m.short_name,
-            m.description_arabic, m.unit_name, m.group_id, m.subgroup_id, m.stock_type,
+/**
+ * Products the till may sell — a subquery on $1 = companyId, $2 = branchId.
+ * Default: only products stocked at this branch (a product_inventory row here,
+ * i.e. transferred in). catalogAll (superadmin "Sell only transferred stock" off):
+ * every active company product; one never stocked here takes the main store's
+ * price (location_type STORE, else the lowest branch) with qty 0, so the till
+ * shows its zero-stock popup. A branch row switched INACTIVE still hides it.
+ * location_type is read via to_jsonb: older databases lack it (migration 134).
+ */
+function sellableProducts(catalogAll) {
+  if (!catalogAll) {
+    return `SELECT ${PRODUCT_COLS},
             i.unit_price, i.minimum_retail_price, i.maximum_retail_price,
             i.qty_on_hand, i.output_tax_1_rate
      FROM core.product_master m
@@ -47,8 +48,47 @@ export async function searchProduct(pool, companyId, branchId, { barcode = null,
      WHERE m.company_id = $1
        AND i.branch_id  = $2
        AND m.record_status = 'ACTIVE'
-       AND i.record_status = 'ACTIVE'
-       ${filterSql}
+       AND i.record_status = 'ACTIVE'`;
+  }
+  return `SELECT ${PRODUCT_COLS},
+            COALESCE(i.unit_price, w.unit_price)                     AS unit_price,
+            COALESCE(i.minimum_retail_price, w.minimum_retail_price) AS minimum_retail_price,
+            COALESCE(i.maximum_retail_price, w.maximum_retail_price) AS maximum_retail_price,
+            COALESCE(i.qty_on_hand, 0)                               AS qty_on_hand,
+            COALESCE(i.output_tax_1_rate, w.output_tax_1_rate)       AS output_tax_1_rate
+     FROM core.product_master m
+     LEFT JOIN core.product_inventory i
+       ON i.company_id = m.company_id AND i.product_id = m.product_id AND i.branch_id = $2
+     LEFT JOIN LATERAL (
+       SELECT s.unit_price, s.minimum_retail_price, s.maximum_retail_price, s.output_tax_1_rate
+       FROM core.product_inventory s
+       JOIN core.branch_master b ON b.company_id = s.company_id AND b.branch_id = s.branch_id
+       WHERE i.product_id IS NULL
+         AND s.company_id = m.company_id AND s.product_id = m.product_id
+         AND s.record_status = 'ACTIVE'
+       ORDER BY ((to_jsonb(b) ->> 'location_type') = 'STORE') DESC NULLS LAST, s.branch_id
+       LIMIT 1
+     ) w ON TRUE
+     WHERE m.company_id = $1
+       AND m.record_status = 'ACTIVE'
+       AND (i.record_status = 'ACTIVE' OR (i.product_id IS NULL AND w.unit_price IS NOT NULL))`;
+}
+
+export async function searchProduct(pool, companyId, branchId, { barcode = null, productCode = null, catalogAll = false }) {
+  const params = [companyId, branchId];
+  let filterSql = '';
+
+  if (barcode != null && String(barcode).trim() !== '') {
+    params.push(String(barcode).trim());
+    filterSql = `AND p.barcode = $${params.length}`;
+  } else if (productCode != null && String(productCode).trim() !== '') {
+    params.push(String(productCode).trim().toLowerCase());
+    filterSql = `AND LOWER(p.product_code) = $${params.length}`;
+  }
+
+  const { rows } = await pool.query(
+    `SELECT * FROM (${sellableProducts(catalogAll)}) p
+     WHERE TRUE ${filterSql}
      LIMIT 1`,
     params,
   );
@@ -56,7 +96,7 @@ export async function searchProduct(pool, companyId, branchId, { barcode = null,
   return rows.length > 0 ? mapProduct(rows[0]) : null;
 }
 
-export async function lookupProducts(pool, companyId, branchId, { q = '', maxPrice = null, groupId = null }) {
+export async function lookupProducts(pool, companyId, branchId, { q = '', maxPrice = null, groupId = null, catalogAll = false }) {
   const term = String(q).trim();
   const params = [companyId, branchId];
   const conditions = [];
@@ -64,39 +104,29 @@ export async function lookupProducts(pool, companyId, branchId, { q = '', maxPri
   if (term) {
     params.push(`%${term.toLowerCase()}%`);
     conditions.push(
-      `(LOWER(m.product_name) LIKE $${params.length}
-        OR LOWER(m.short_name)  LIKE $${params.length}
-        OR LOWER(m.product_code) LIKE $${params.length}
-        OR LOWER(m.barcode) LIKE $${params.length})`,
+      `(LOWER(p.product_name) LIKE $${params.length}
+        OR LOWER(p.short_name)  LIKE $${params.length}
+        OR LOWER(p.product_code) LIKE $${params.length}
+        OR LOWER(p.barcode) LIKE $${params.length})`,
     );
   }
 
   if (maxPrice != null && !Number.isNaN(Number(maxPrice))) {
     params.push(Number(maxPrice));
-    conditions.push(`i.unit_price <= $${params.length}`);
+    conditions.push(`p.unit_price <= $${params.length}`);
   }
 
   if (groupId != null && Number.isFinite(Number(groupId))) {
     params.push(Number(groupId));
-    conditions.push(`m.group_id = $${params.length}`);
+    conditions.push(`p.group_id = $${params.length}`);
   }
 
   const whereExtra = conditions.length ? `AND ${conditions.join(' AND ')}` : '';
 
   const { rows } = await pool.query(
-    `SELECT m.product_id, m.product_code, m.barcode, m.product_name, m.short_name,
-            m.description_arabic, m.unit_name, m.group_id, m.subgroup_id, m.stock_type,
-            i.unit_price, i.minimum_retail_price, i.maximum_retail_price,
-            i.qty_on_hand, i.output_tax_1_rate
-     FROM core.product_master m
-     INNER JOIN core.product_inventory i
-       ON m.company_id = i.company_id AND m.product_id = i.product_id
-     WHERE m.company_id = $1
-       AND i.branch_id  = $2
-       AND m.record_status = 'ACTIVE'
-       AND i.record_status = 'ACTIVE'
-       ${whereExtra}
-     ORDER BY m.product_name
+    `SELECT * FROM (${sellableProducts(catalogAll)}) p
+     WHERE TRUE ${whereExtra}
+     ORDER BY p.product_name
      LIMIT 100`,
     params,
   );
@@ -104,22 +134,38 @@ export async function lookupProducts(pool, companyId, branchId, { q = '', maxPri
   return rows.map(mapProduct);
 }
 
-/** Every active product of the branch — Counter-POS offline cache snapshot. */
-export async function listAllProducts(pool, companyId, branchId) {
+/** Every sellable product — Counter-POS offline cache snapshot. */
+export async function listAllProducts(pool, companyId, branchId, catalogAll = false) {
   const { rows } = await pool.query(
-    `SELECT m.product_id, m.product_code, m.barcode, m.product_name, m.short_name,
-            m.description_arabic, m.unit_name, m.group_id, m.subgroup_id, m.stock_type,
-            i.unit_price, i.minimum_retail_price, i.maximum_retail_price,
-            i.qty_on_hand, i.output_tax_1_rate
-     FROM core.product_master m
-     INNER JOIN core.product_inventory i
-       ON m.company_id = i.company_id AND m.product_id = i.product_id
-     WHERE m.company_id = $1
-       AND i.branch_id  = $2
-       AND m.record_status = 'ACTIVE'
-       AND i.record_status = 'ACTIVE'
-     ORDER BY m.product_name`,
+    `SELECT * FROM (${sellableProducts(catalogAll)}) p ORDER BY p.product_name`,
     [companyId, branchId],
   );
   return rows.map(mapProduct);
+}
+
+/**
+ * A product sold at a branch that never stocked it gets that branch's inventory
+ * row (qty 0, main store's pricing) so the sale's stock-out lands on qty_on_hand.
+ * Returns the copied average cost (null when no other branch stocks it).
+ */
+export async function ensureBranchInventoryRow(client, companyId, branchId, productId, actor) {
+  const { rows } = await client.query(
+    `SELECT s.branch_id
+     FROM core.product_inventory s
+     JOIN core.branch_master b ON b.company_id = s.company_id AND b.branch_id = s.branch_id
+     WHERE s.company_id = $1 AND s.product_id = $2 AND s.branch_id <> $3
+       AND NOT EXISTS (SELECT 1 FROM core.product_inventory x
+                       WHERE x.company_id = $1 AND x.branch_id = $3 AND x.product_id = $2)
+     ORDER BY ((to_jsonb(b) ->> 'location_type') = 'STORE') DESC NULLS LAST, s.branch_id
+     LIMIT 1`,
+    [companyId, productId, branchId],
+  );
+  if (!rows.length) return null;
+  await ensureInventoryRow(client, companyId, Number(rows[0].branch_id), branchId, productId, actor);
+  const { rows: made } = await client.query(
+    `SELECT average_cost FROM core.product_inventory
+     WHERE company_id = $1 AND branch_id = $2 AND product_id = $3`,
+    [companyId, branchId, productId],
+  );
+  return made.length ? Number(made[0].average_cost ?? 0) : null;
 }

@@ -127,7 +127,7 @@ export async function exportRows(db, companyId, branchId, entityType) {
       sql: `SELECT m.product_code, m.barcode, m.product_name,
                    i.average_cost, i.last_purchase_cost AS purchase_cost,
                    i.unit_price AS price_excl_vat, COALESCE(i.output_tax_1_rate, 0) AS vat_percent,
-                   ROUND(COALESCE(i.unit_price, 0) * (1 + COALESCE(i.output_tax_1_rate, 0) / 100), 2) AS price_incl_vat
+                   i.price_with_vat AS price_incl_vat
               FROM core.product_inventory i
               JOIN core.product_master m ON m.company_id=i.company_id AND m.product_id=i.product_id
              WHERE i.company_id=$1 AND i.branch_id=$2 AND m.record_status='ACTIVE'
@@ -217,20 +217,22 @@ export async function updateInventoryPricing(db, p) {
             unit_price          = COALESCE($6::numeric, unit_price),
             output_tax_1_rate   = COALESCE($7::numeric, output_tax_1_rate),
             output_tax_1_amount = COALESCE($8::numeric, output_tax_1_amount),
+            price_with_vat      = COALESCE($10::numeric, price_with_vat),
             modified_by=$9, modified_at=NOW()
       WHERE company_id=$1 AND branch_id=$2 AND product_id=$3`,
     [p.companyId, p.branchId, p.productId, p.averageCost, p.purchaseCost, p.unitPrice,
-      p.vatPct, p.vatAmount, p.actor.slice(0, 50)],
+      p.vatPct, p.vatAmount, p.actor.slice(0, 50), p.priceWithVat ?? null],
   );
 }
 
 /** Products for label printing / bulk selection, optionally filtered by group / sub-group. */
 export async function labelProducts(db, companyId, branchId, { search = '', groupId = null, subGroupId = null } = {}) {
   const { rows } = await db.query(
-    `SELECT m.product_id, m.product_code, m.barcode, m.product_name, m.short_name, m.unit_name,
+    `SELECT m.product_id, m.product_code, m.barcode, m.product_name, m.short_name, m.brand_name, m.unit_name,
             m.group_id, m.subgroup_id,
             g.group_description AS group_name, sg.sub_group_description AS sub_group_name,
             i.qty_on_hand, i.unit_price, i.output_tax_1_rate, i.average_cost,
+            i.price_with_vat, i.price_level_1,
             i.reorder_level, i.reorder_qty, i.location_code
        FROM core.product_master m
        LEFT JOIN core.product_inventory i ON i.company_id=m.company_id
@@ -250,6 +252,16 @@ export async function labelProducts(db, companyId, branchId, { search = '', grou
     [companyId, branchId, groupId, subGroupId, search],
   );
   return rows;
+}
+
+export async function findSupplierByName(db, companyId, name) {
+  const { rows } = await db.query(
+    `SELECT supplier_id FROM biz.supplier_master
+      WHERE company_id=$1 AND LOWER(TRIM(supplier_name))=LOWER(TRIM($2)) AND record_status='ACTIVE'
+      ORDER BY supplier_id LIMIT 1`,
+    [companyId, name],
+  );
+  return rows[0] ? Number(rows[0].supplier_id) : null;
 }
 
 export async function findGroupByName(db, companyId, branchId, name) {
@@ -279,21 +291,24 @@ export async function insertProduct(db, p) {
   await db.query(
     `INSERT INTO core.product_master
        (company_id, product_id, product_code, barcode, product_name, short_name,
-        brand_name, unit_name, product_type, stock_type, group_id, subgroup_id, pack_qty, product_status,
+        brand_name, unit_name, product_type, stock_type, group_id, subgroup_id, last_supplier_id, pack_qty, product_status,
         record_status, created_by, modified_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$12,$13,1,'ACTIVE','ACTIVE',$11,$11)`,
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$12,$13,$14,1,'ACTIVE','ACTIVE',$11,$11)`,
     [p.companyId,p.productId,p.productCode,p.barcode||null,p.productName,p.shortName||null,
       p.brandName||null,p.unitName||null,p.productType||null,p.stockType||null,p.actor,
-      p.groupId ?? null,p.subGroupId ?? null],
+      p.groupId ?? null,p.subGroupId ?? null,p.supplierId ?? null],
   );
+  // price_with_vat 0 → trigger (migration 144) derives it from unit_price + output VAT.
   await db.query(
     `INSERT INTO core.product_inventory
        (company_id, branch_id, product_inventory_id, product_id, pack_qty, qty_on_hand,
         average_cost, last_purchase_cost, unit_price, reorder_level, reorder_qty,
-        location_code, record_status, created_by, modified_by)
-     VALUES ($1,$2,$3,$4,1,$5,$6,$6,$7,$8,$9,$10,'ACTIVE',$11,$11)`,
+        location_code, record_status, created_by, modified_by,
+        input_tax_1_rate, input_tax_1_amount, output_tax_1_rate, output_tax_1_amount, price_with_vat)
+     VALUES ($1,$2,$3,$4,1,$5,$6,$6,$7,$8,$9,$10,'ACTIVE',$11,$11,$12,$13,$14,$15,$16)`,
     [p.companyId,p.branchId,p.inventoryId,p.productId,p.qtyOnHand,p.averageCost,p.unitPrice,
-      p.reorderLevel,p.reorderQty,p.locationCode||null,p.actor],
+      p.reorderLevel,p.reorderQty,p.locationCode||null,p.actor,
+      p.vatInPct ?? 0,p.vatInAmount ?? 0,p.vatOutPct ?? 0,p.vatOutAmount ?? 0,p.priceWithVat ?? 0],
   );
 }
 

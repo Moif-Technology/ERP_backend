@@ -1,6 +1,7 @@
 import * as trialBalanceRepo from '../repositories/trialBalance.repository.js';
 import { getProfitAndLossTree } from './profitAndLossTree.service.js';
 import { resolveReportBranchId } from '../utils/reportBranch.js';
+import { getCompanyDecimals, roundTo } from '../../utils/money.js';
 
 const HISTORIC_FROM = '1900-01-01';
 
@@ -41,10 +42,6 @@ function movementMapFromRows(rows) {
     });
   }
   return map;
-}
-
-function round2(n) {
-  return Math.round((Number(n) || 0) * 100) / 100;
 }
 
 function signedNet(dr, cr) {
@@ -99,7 +96,7 @@ function findGroupByAliases(accounts, ...aliases) {
   return null;
 }
 
-function createNodeFactory() {
+function createNodeFactory(round) {
   let nextId = 1;
   const nodes = [];
   const add = (parentId, payload) => {
@@ -110,15 +107,15 @@ function createNodeFactory() {
       accountId: payload.accountId != null ? Number(payload.accountId) : 0,
       levelType: payload.levelType,
       name: payload.name,
-      amount: round2(payload.amount),
+      amount: round(payload.amount),
     });
     return id;
   };
   return { nodes, add };
 }
 
-function formatMoneyPlain(n) {
-  return round2(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function formatMoneyPlain(n, dp) {
+  return roundTo(n, dp).toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp });
 }
 
 function formatVoucherLabel(row) {
@@ -139,6 +136,8 @@ export async function getBalanceSheetTree(pool, authStaff, query) {
   const branchId = resolveReportBranchId(query, authStaff);
   const dateFrom = query.dateFrom || todayIso();
   const dateTo = query.dateTo || dateFrom;
+  const dp = await getCompanyDecimals(pool, companyId);
+  const round = (n) => roundTo(n, dp);
 
   const accounts = (await trialBalanceRepo.listChartAccounts(pool, companyId)).map(mapAccount);
   const childrenByParent = new Map();
@@ -162,8 +161,8 @@ export async function getBalanceSheetTree(pool, authStaff, query) {
   const cumulativeMap = movementMapFromRows(cumulativeRows);
   const closingStock = stockValue;
 
-  const liability = createNodeFactory();
-  const asset = createNodeFactory();
+  const liability = createNodeFactory(round);
+  const asset = createNodeFactory(round);
   const postingAccountIds = [];
 
   function addChildNodes(dtSide, groupAccNo, parentNodeId, isCurrentAssetsRoot) {
@@ -267,7 +266,7 @@ export async function getBalanceSheetTree(pool, authStaff, query) {
     plCurrent = 0;
   }
 
-  const plTotal = round2(plOpening + plCurrent);
+  const plTotal = round(plOpening + plCurrent);
   if (Math.abs(plTotal) > 0.005) {
     const side = plTotal > 0 ? liability : asset;
     const rootId = side.add(0, {
@@ -279,13 +278,13 @@ export async function getBalanceSheetTree(pool, authStaff, query) {
     side.add(rootId, {
       accountId: -98,
       levelType: 'INFO',
-      name: `Opening Balance    ${formatMoneyPlain(plOpening)}`,
+      name: `Opening Balance    ${formatMoneyPlain(plOpening, dp)}`,
       amount: 0,
     });
     side.add(rootId, {
       accountId: -98,
       levelType: 'INFO',
-      name: `Current Period     ${formatMoneyPlain(plCurrent)}`,
+      name: `Current Period     ${formatMoneyPlain(plCurrent, dp)}`,
       amount: 0,
     });
   }
@@ -296,7 +295,7 @@ export async function getBalanceSheetTree(pool, authStaff, query) {
 
   let liabTotal = sumRootGroups(liability.nodes);
   let assetTotal = sumRootGroups(asset.nodes);
-  const diff = round2(assetTotal - liabTotal);
+  const diff = round(assetTotal - liabTotal);
 
   if (Math.abs(diff) > 0.005) {
     if (diff > 0) {
@@ -359,12 +358,12 @@ export async function getBalanceSheetTree(pool, authStaff, query) {
     branchId: branchId || null,
     liabilityNodes: liability.nodes,
     assetNodes: asset.nodes,
-    totalLiabilities: round2(liabTotal),
-    totalAssets: round2(assetTotal),
-    difference: round2(assetTotal - liabTotal),
-    plOpening: round2(plOpening),
-    plCurrent: round2(plCurrent),
+    totalLiabilities: round(liabTotal),
+    totalAssets: round(assetTotal),
+    difference: round(assetTotal - liabTotal),
+    plOpening: round(plOpening),
+    plCurrent: round(plCurrent),
     netProfitLoss: plTotal,
-    closingStock: round2(closingStock),
+    closingStock: round(closingStock),
   };
 }

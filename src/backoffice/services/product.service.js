@@ -6,6 +6,7 @@ import * as subGroupRepo from '../repositories/subGroup.repository.js';
 import { generateScopedAutoCode } from '../../utils/autoCode.js';
 import { assertLimitAvailable } from '../../core/services/entitlement.service.js';
 import { nextDocNo } from '../../shared/services/docSequence.service.js';
+import { getCompanyDecimals, roundTo, STORAGE_DECIMALS } from '../../utils/money.js';
 
 function parsePackLines(raw) {
   if (!Array.isArray(raw)) return [];
@@ -63,11 +64,11 @@ function parseBranchId(raw) {
   return n;
 }
 
-function parseMoney(v, fallback = 0) {
+function parseMoney(v, fallback = 0, dp = 2) {
   if (v == null || v === '') return fallback;
   const n = Number(v);
   if (!Number.isFinite(n)) return fallback;
-  return Math.round(n * 100) / 100;
+  return roundTo(n, dp);
 }
 
 function parseMoney4(v, fallback = 1) {
@@ -270,22 +271,26 @@ export async function createProduct(pool, body, authStaff) {
   const packQtyMaster = parseMoney4(body.packQty, 1);
   const packQtyInv = parseMoney4(body.supplierPackQty ?? body.packQty, packQtyMaster);
 
-  const unitPrice = parseMoney(body.unitPrice);
-  const minUnitPrice = parseMoney(body.minUnitPrice);
-  const averageCost = parseMoney(body.averageCost);
-  const lastPurchCost = parseMoney(body.lastPurchCost);
-  const baseCost = parseMoney(body.baseCost);
+  // Net price + costs keep 4 decimals so gross → net → gross lands back on the typed shelf
+  // price; everything shown to customers rounds to Company Profile → Decimal Places.
+  const dp = await getCompanyDecimals(pool, companyId);
+  const unitPrice = parseMoney(body.unitPrice, 0, STORAGE_DECIMALS);
+  const minUnitPrice = parseMoney(body.minUnitPrice, 0, dp);
+  const averageCost = parseMoney(body.averageCost, 0, STORAGE_DECIMALS);
+  const lastPurchCost = parseMoney(body.lastPurchCost, 0, STORAGE_DECIMALS);
+  const baseCost = parseMoney(body.baseCost, 0, STORAGE_DECIMALS);
   const discountPct = parseMoney(body.discountPct);
   const marginPct = parseMoney(body.marginPct);
-  const vatIn = parseMoney(body.vatIn);
+  const vatIn = parseMoney(body.vatIn, 0, dp);
   const vatInPct = parseMoney(body.vatInPct);
-  const vatOut = parseMoney(body.vatOut);
+  const vatOut = parseMoney(body.vatOut, 0, dp);
   const vatOutPct = parseMoney(body.vatOutPct);
-  const priceLevel1 = parseMoney(body.priceLevel1);
-  const priceLevel2 = parseMoney(body.priceLevel2);
-  const priceLevel3 = parseMoney(body.priceLevel3);
-  const priceLevel4 = parseMoney(body.priceLevel4);
-  const priceLevel5 = parseMoney(body.priceLevel5);
+  const priceWithVat = parseMoney(body.priceWithVat, null, dp); // null → DB trigger derives it
+  const priceLevel1 = parseMoney(body.priceLevel1, 0, dp);
+  const priceLevel2 = parseMoney(body.priceLevel2, 0, dp);
+  const priceLevel3 = parseMoney(body.priceLevel3, 0, dp);
+  const priceLevel4 = parseMoney(body.priceLevel4, 0, dp);
+  const priceLevel5 = parseMoney(body.priceLevel5, 0, dp);
 
   const qtyOnHand = parseQty4(body.qtyOnHand);
   const reorderLevel = parseMoney4(body.reorderLevel, 0);
@@ -391,8 +396,8 @@ export async function createProduct(pool, body, authStaff) {
         productIdentity,
         isDailyTransactionItem: false,
         cookingTimeMinutes: parseMoney(body.cookingTimeMinutes, 0),
-        parcelCharges: parseMoney(body.parcelCharges, 0),
-        additionalCharges: parseMoney(body.additionalCharges, 0),
+        parcelCharges: parseMoney(body.parcelCharges, 0, dp),
+        additionalCharges: parseMoney(body.additionalCharges, 0, dp),
         counterPopupFlag: false,
         createdBy: userLabel,
         modifiedBy: userLabel,
@@ -435,6 +440,7 @@ export async function createProduct(pool, body, authStaff) {
       inputTax1Rate: vatInPct,
       outputTax1Amount: vatOut,
       outputTax1Rate: vatOutPct,
+      priceWithVat,
       createdBy: userLabel,
       modifiedBy: userLabel,
     });
@@ -501,6 +507,7 @@ function formatCreatedProduct(masterRow, invRow, branchId) {
       lastPurchaseCost: Number(i.last_purchase_cost) || 0,
       averageCost: Number(i.average_cost) || 0,
       unitPrice: Number(i.unit_price) || 0,
+      priceWithVat: Number(i.price_with_vat) || 0,
       minimumRetailPrice: Number(i.minimum_retail_price) || 0,
       maximumRetailPrice: Number(i.maximum_retail_price) || 0,
       priceLevel1: Number(i.price_level_1) || 0,
@@ -658,23 +665,27 @@ export async function updateProduct(pool, productId, body, authStaff) {
  
   const packQtyMaster  = parseMoney4(body.packQty, 1);
   const packQtyInv     = parseMoney4(body.supplierPackQty ?? body.packQty, packQtyMaster);
-  const unitPrice      = parseMoney(body.unitPrice);
-  const minUnitPrice   = parseMoney(body.minUnitPrice);
-  const averageCost    = parseMoney(body.averageCost);
-  const lastPurchCost  = parseMoney(body.lastPurchCost);
-  const baseCost       = parseMoney(body.baseCost);
+  // Same precision rules as createProduct.
+  const dp = await getCompanyDecimals(pool, companyId);
+  const unitPrice      = parseMoney(body.unitPrice, 0, STORAGE_DECIMALS);
+  const minUnitPrice   = parseMoney(body.minUnitPrice, 0, dp);
+  const averageCost    = parseMoney(body.averageCost, 0, STORAGE_DECIMALS);
+  const lastPurchCost  = parseMoney(body.lastPurchCost, 0, STORAGE_DECIMALS);
+  const baseCost       = parseMoney(body.baseCost, 0, STORAGE_DECIMALS);
   const discountPct    = parseMoney(body.discountPct);
   const marginPct      = parseMoney(body.marginPct);
-  const vatIn          = parseMoney(body.vatIn);
+  const vatIn          = parseMoney(body.vatIn, 0, dp);
   const vatInPct       = parseMoney(body.vatInPct);
-  const vatOut         = parseMoney(body.vatOut);
+  const vatOut         = parseMoney(body.vatOut, 0, dp);
   const vatOutPct      = parseMoney(body.vatOutPct);
-  const priceLevel1    = parseMoney(body.priceLevel1);
-  const priceLevel2    = parseMoney(body.priceLevel2);
-  const priceLevel3    = parseMoney(body.priceLevel3);
-  const priceLevel4    = parseMoney(body.priceLevel4);
-  const priceLevel5    = parseMoney(body.priceLevel5);
-  const qtyOnHand      = parseQty4(body.qtyOnHand);
+  const priceWithVat   = parseMoney(body.priceWithVat, null, dp); // null → keep / trigger derives
+  const priceLevel1    = parseMoney(body.priceLevel1, 0, dp);
+  const priceLevel2    = parseMoney(body.priceLevel2, 0, dp);
+  const priceLevel3    = parseMoney(body.priceLevel3, 0, dp);
+  const priceLevel4    = parseMoney(body.priceLevel4, 0, dp);
+  const priceLevel5    = parseMoney(body.priceLevel5, 0, dp);
+  // Key absent → null → repo keeps the stored qty (a concurrent sale is not reverted). ProductEntry always sends it.
+  const qtyOnHand      = body.qtyOnHand === undefined ? null : parseQty4(body.qtyOnHand);
   const reorderLevel   = parseMoney4(body.reorderLevel, 0);
   const reorderQty     = parseMoney4(body.reorderQty, 0);
   const wantsAutoBarcode = Boolean(body.newBarcode);
@@ -765,6 +776,7 @@ export async function updateProduct(pool, productId, body, authStaff) {
       inputTax1Rate:            vatInPct,
       outputTax1Amount:         vatOut,
       outputTax1Rate:           vatOutPct,
+      priceWithVat,
       modifiedBy:               userLabel,
     });
  

@@ -2,6 +2,8 @@
  * Session for ERP_frontend after login/register: staff user + company/branch context.
  * System parameters can be added later via a dedicated endpoint.
  */
+import { clampDecimals } from '../../utils/money.js';
+
 export function buildSessionPayload(row, access = null) {
   const {
     id: staffPk,
@@ -17,6 +19,7 @@ export function buildSessionPayload(row, access = null) {
     company_name: companyName,
     company_address: companyAddress,
     currency,
+    decimal_places: decimalPlaces,
     business_variant: businessVariant,
     branch_name: branchName,
     software_type_code: softwareTypeCode,
@@ -29,8 +32,11 @@ export function buildSessionPayload(row, access = null) {
   // stationId = software station (maps to station_master.station_id)
   // branchId  = physical location (maps to station_master.branch_id = branch_master.branch_id)
   // Falls back to rawBranchId for both when station JOIN returned nothing (edge case).
-  const stationId = station_id ?? rawBranchId;
-  const branchId  = physical_branch_id ?? rawBranchId;
+  // COUNTER_POS stations are enrolled devices under a branch, not branch mirrors,
+  // so an ERP login keeps the staff's own branch (see authMiddleware).
+  const isCounterPosStation = station_type === 'COUNTER_POS';
+  const stationId = (isCounterPosStation ? null : station_id) ?? rawBranchId;
+  const branchId  = (isCounterPosStation ? null : physical_branch_id) ?? rawBranchId;
 
   const payload = {
     user: {
@@ -55,6 +61,7 @@ export function buildSessionPayload(row, access = null) {
       softwareType: softwareTypeCode || 'ERP',
       businessVariant: businessVariant || 'salon',
       currency: currency || 'AED',
+      decimalPlaces: clampDecimals(decimalPlaces),
     },
   };
 

@@ -1,6 +1,7 @@
 import { withTransaction } from '../../../config/db.js';
 import * as kotRepo from '../repositories/kot.repository.js';
 import { requireChiefCashierOrAdmin } from './adminApproval.service.js';
+import { moneyRounder } from '../../../utils/money.js';
 
 function num(v, d = 0) {
   if (v == null || v === '') return d;
@@ -229,6 +230,30 @@ export async function buildKotDetailsPayload(executor, companyId, kotMasterId) {
   return { success: true, data };
 }
 
+/* ── Offline till sync: client_uuid idempotency (migration 142) ─────────── */
+
+let kotUuidReady = false;
+let kotUuidCheckedAt = 0;
+/** True once ops.kot_master.client_uuid exists; re-checked every 5 min until it does. */
+async function hasKotClientUuid(pool) {
+  if (kotUuidReady) return true;
+  if (Date.now() - kotUuidCheckedAt < 300000) return false;
+  kotUuidCheckedAt = Date.now();
+  const { rows } = await pool.query(
+    `SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'ops' AND table_name = 'kot_master' AND column_name = 'client_uuid'
+      LIMIT 1`
+  );
+  kotUuidReady = rows.length > 0;
+  return kotUuidReady;
+}
+
+/** Operation id generated on the till; null when absent or malformed. */
+function readClientUuid(body) {
+  const id = String(body?.clientUuid ?? '').trim();
+  return /^[A-Za-z0-9-]{8,64}$/.test(id) ? id : null;
+}
+
 async function areaKotPrefix(client, companyId, stationId, areaId) {
   const area = await kotRepo.findArea(client, companyId, stationId, areaId);
   const p = area?.kot_prefix;
@@ -302,11 +327,37 @@ export async function saveKot(pool, body, authStaff, access = null) {
 
   const waiterMandatory = num(body.ISWaiterMandatory ?? body.ISWaiterMandotory, 0) === 1;
   const auditBy = parseLong(authStaff.staff_id) ?? parseLong(authStaff.id) ?? null;
+  const clientUuid = readClientUuid(body);
+  const trackUuid = clientUuid != null && (await hasKotClientUuid(pool));
 
   return withTransaction(async (client) => {
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text))', [
       `ops.kot_save:${companyId}`,
     ]);
+
+    // Same till operation uploaded again (lost response / offline sync): return the KOT
+    // as it stands. Must run before the table-conflict check — the KOT would conflict with itself.
+    if (trackUuid) {
+      const { rows: dup } = await client.query(
+        `SELECT kot_master_id, kot_prefix FROM ops.kot_master
+          WHERE company_id = $1 AND client_uuid = $2 LIMIT 1`,
+        [companyId, clientUuid]
+      );
+      if (dup.length) {
+        const dupId = Number(dup[0].kot_master_id);
+        const kotDetails = await buildKotDetailsPayload(client, companyId, dupId);
+        return {
+          ok: true,
+          duplicate: true,
+          msg: 'KOT already saved.',
+          CurrentKOTID: String(dupId),
+          KotPrefix: dup[0].kot_prefix ?? '',
+          KotNumber: kotDetails.data?.[0]?.KotNumber ?? '',
+          newKotChildIds: [],
+          kotDetails,
+        };
+      }
+    }
 
     const area = areaId > 0 ? await kotRepo.findArea(client, companyId, stationId, areaId) : null;
     const supplyType = normalizeSupplyType(area?.supply_type);
@@ -361,6 +412,8 @@ export async function saveKot(pool, body, authStaff, access = null) {
 
     let kotMasterId;
     let newKotChildIds = [];
+    // Lines the till already printed in the kitchen while offline: never print them again.
+    const offlinePrintedIds = [];
     let prefix = (body.mfKotPrefix ?? area?.kot_prefix ?? '').toString().trim();
 
     const tax1RateM = num(body.gvTax1Percentage ?? body.Tax1RateM ?? body.tax1RateM, 0);
@@ -406,6 +459,7 @@ export async function saveKot(pool, body, authStaff, access = null) {
         modifiedBy: auditBy,
       });
       newKotChildIds.push(kotChildId);
+      if (Number(it.OfflinePrinted ?? it.offlinePrinted) === 1) offlinePrintedIds.push(kotChildId);
       return kotChildId;
     }
 
@@ -490,6 +544,20 @@ export async function saveKot(pool, body, authStaff, access = null) {
       }
 
       await kotRepo.updateKotMasterTotals(client, companyId, kotMasterId, auditBy, tax1RateM);
+    }
+
+    if (offlinePrintedIds.length) {
+      await client.query(
+        `UPDATE ops.kot_child SET print_count = GREATEST(COALESCE(print_count, 0), 1)
+          WHERE company_id = $1 AND kot_child_id = ANY($2::bigint[])`,
+        [companyId, offlinePrintedIds]
+      );
+    }
+    if (trackUuid) {
+      await client.query(
+        `UPDATE ops.kot_master SET client_uuid = $3 WHERE company_id = $1 AND kot_master_id = $2`,
+        [companyId, kotMasterId, clientUuid]
+      );
     }
 
     const kotDetails = await buildKotDetailsPayload(client, companyId, kotMasterId);
@@ -769,20 +837,20 @@ function roundMoney(n) {
   return Math.round(Number(n) * 100) / 100;
 }
 
-function qtyChangeAmounts(row, newQty) {
+function qtyChangeAmounts(row, newQty, round) {
   const unitPrice = num(row.unit_price, 0);
   const oldQty = num(row.qty, 0);
   const oldGross = unitPrice * oldQty;
   const discPerc = oldGross > 0 ? (num(row.item_discount, 0) / oldGross) * 100 : 0;
   const taxRate = num(row.tax_1_rate, 0);
-  const itemDiscount = roundMoney(unitPrice * newQty * (discPerc / 100));
-  const subTotal = roundMoney(unitPrice * newQty - itemDiscount);
-  const tax1Amount = roundMoney(subTotal * (taxRate / 100));
+  const itemDiscount = round(unitPrice * newQty * (discPerc / 100));
+  const subTotal = round(unitPrice * newQty - itemDiscount);
+  const tax1Amount = round(subTotal * (taxRate / 100));
   return {
     itemDiscount,
     subTotal,
     tax1Amount,
-    lineTotal: roundMoney(subTotal + tax1Amount),
+    lineTotal: round(subTotal + tax1Amount),
   };
 }
 
@@ -818,6 +886,7 @@ export async function updateKotItemQty(pool, authStaff, kotMasterIdRaw, body = {
     const row = children.find((r) => Number(r.kot_child_id) === kotChildId);
     if (!row) throw bad('Select an Item. . .', 400, 'NO_SELECTION');
 
+    const round = await moneyRounder(client, companyId);
     const oldQty = num(row.qty, 0);
     if (oldQty > newQty) {
       const branchId = await kotRepo.resolveItemClearBranchId(
@@ -841,11 +910,11 @@ export async function updateKotItemQty(pool, authStaff, kotMasterIdRaw, body = {
         qty: diff,
         unitCost: row.unit_cost,
         unitPrice: row.unit_price,
-        lineTotal: roundMoney(num(row.unit_price, 0) * diff),
+        lineTotal: round(num(row.unit_price, 0) * diff),
       });
     }
 
-    const amounts = qtyChangeAmounts(row, newQty);
+    const amounts = qtyChangeAmounts(row, newQty, round);
     await kotRepo.updateKotChildQty(client, {
       companyId,
       kotMasterId,
@@ -1094,10 +1163,6 @@ export async function joinKots(pool, authStaff, body = {}) {
   }
 }
 
-function round2(n) {
-  return Math.round((Number(n) || 0) * 100) / 100;
-}
-
 function rowDec(row, ...keys) {
   for (const key of keys) {
     if (row && row[key] != null && row[key] !== '') {
@@ -1120,6 +1185,7 @@ async function splitMoveChildRow(client, {
   auditBy,
   stationId,
   branchId,
+  round,
 }) {
   if (!(sourceKotChildId > 0) || !(splitQty > 0)) {
     throw bad('Invalid split item qty.', 400, 'SPLIT_QTY');
@@ -1142,29 +1208,29 @@ async function splitMoveChildRow(client, {
   }
 
   const ratio = splitQty / dbQty;
-  const splitAmount = round2(rowDec(src, 'amount') * ratio);
-  const splitDiscount = round2(rowDec(src, 'item_discount') * ratio);
-  const splitTax2Amount = round2(rowDec(src, 'tax_2_amount') * ratio);
-  const splitTax3Amount = round2(rowDec(src, 'tax_3_amount') * ratio);
+  const splitAmount = round(rowDec(src, 'amount') * ratio);
+  const splitDiscount = round(rowDec(src, 'item_discount') * ratio);
+  const splitTax2Amount = round(rowDec(src, 'tax_2_amount') * ratio);
+  const splitTax3Amount = round(rowDec(src, 'tax_3_amount') * ratio);
   let sub = Number(splitSubTotal) || 0;
   let tax1 = Number(splitTax1Amount) || 0;
   let line = Number(splitLineTotal) || 0;
-  if (sub <= 0) sub = round2(rowDec(src, 'sub_total') * ratio);
-  if (tax1 <= 0) tax1 = round2(rowDec(src, 'tax_1_amount') * ratio);
-  if (line <= 0) line = round2(rowDec(src, 'line_total') * ratio);
+  if (sub <= 0) sub = round(rowDec(src, 'sub_total') * ratio);
+  if (tax1 <= 0) tax1 = round(rowDec(src, 'tax_1_amount') * ratio);
+  if (line <= 0) line = round(rowDec(src, 'line_total') * ratio);
 
   await kotRepo.updateKotChildSplitRemain(client, {
     companyId,
     kotMasterId: sourceKotId,
     kotChildId: sourceKotChildId,
     qty: dbQty - splitQty,
-    amount: round2(rowDec(src, 'amount') - splitAmount),
-    itemDiscount: round2(rowDec(src, 'item_discount') - splitDiscount),
-    lineTotal: round2(rowDec(src, 'line_total') - line),
-    subTotal: round2(rowDec(src, 'sub_total') - sub),
-    tax1Amount: round2(rowDec(src, 'tax_1_amount') - tax1),
-    tax2Amount: round2(rowDec(src, 'tax_2_amount') - splitTax2Amount),
-    tax3Amount: round2(rowDec(src, 'tax_3_amount') - splitTax3Amount),
+    amount: round(rowDec(src, 'amount') - splitAmount),
+    itemDiscount: round(rowDec(src, 'item_discount') - splitDiscount),
+    lineTotal: round(rowDec(src, 'line_total') - line),
+    subTotal: round(rowDec(src, 'sub_total') - sub),
+    tax1Amount: round(rowDec(src, 'tax_1_amount') - tax1),
+    tax2Amount: round(rowDec(src, 'tax_2_amount') - splitTax2Amount),
+    tax3Amount: round(rowDec(src, 'tax_3_amount') - splitTax3Amount),
     modifiedBy: auditBy,
   });
 
@@ -1256,6 +1322,7 @@ export async function splitKot(pool, authStaff, body = {}) {
       const kotNumber = await kotRepo.nextKotNumber(client, companyId, stationId, prefix);
       const newKotId = await kotRepo.nextKotMasterId(client, companyId);
 
+      const round = await moneyRounder(client, companyId);
       let subTot = 0;
       let vat = 0;
       let tot = 0;
@@ -1311,6 +1378,7 @@ export async function splitKot(pool, authStaff, body = {}) {
           auditBy,
           stationId,
           branchId: Number(source.branch_id) || branchId,
+          round,
         });
       }
 

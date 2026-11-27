@@ -1,5 +1,6 @@
 import { pool } from '../../../config/db.js';
 import * as repo from '../repositories/posParameter.repository.js';
+import { getCompanyDecimals } from '../../../utils/money.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -110,6 +111,8 @@ function mapToFlutterPayload(merged) {
     // Never saved → fall back to "on if a TRN exists" so old setups keep printing it.
     vatEnabled: num('vat_enabled') ?? (str('tax_registration_no') ? 1 : 0),
     dummyBillName: str('dummy_bill_name'),
+    // Same company key Counter POS uses (Control Panel → Bill copies), 1..10.
+    receiptCopies: Math.max(1, Math.min(10, Math.floor(num('receipt_copies') || 1))),
   };
 }
 
@@ -170,6 +173,8 @@ export async function loadParametersPayload(companyId, branchId = null, stationI
       payload.taxRegistrationNo = vat.vat_trn || '';
       payload.vatEnabled = vat.vat_enabled ? 1 : 0;
     }
+    // Money decimals are tenant-wide too: Company Profile → Decimal Places.
+    payload.currencyPrecession = String(await getCompanyDecimals(client, cid));
 
     return payload;
   } finally {

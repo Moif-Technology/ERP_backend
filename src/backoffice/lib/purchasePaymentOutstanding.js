@@ -1,13 +1,10 @@
 import * as voucherRepo from '../../accounts/repositories/voucher.repository.js';
+import { moneyRounder } from '../../utils/money.js';
 
 function num(v, d = 0) {
   if (v == null || v === '') return d;
   const n = Number(v);
   return Number.isFinite(n) ? n : d;
-}
-
-function round2(n) {
-  return Math.round(n * 100) / 100;
 }
 
 export async function resolvePurchasePaymentVoucherTypeIds(clientOrPool, companyId, branchId) {
@@ -60,7 +57,8 @@ export async function restorePurchaseOutstandingFromPaymentRemoval(client, compa
   const purchaseId = Math.trunc(num(voucherMaster.voucher_posted_id, 0));
   if (purchaseId < 1) return { restored: false };
 
-  const payAmount = round2(num(voucherMaster.voucher_amount, 0));
+  const round = await moneyRounder(client, companyId);
+  const payAmount = round(num(voucherMaster.voucher_amount, 0));
   if (payAmount <= 0) return { restored: false };
 
   const supplierLine = (voucherDetails || []).find((d) => num(d.debit_amount, 0) > 0);
@@ -79,13 +77,13 @@ export async function restorePurchaseOutstandingFromPaymentRemoval(client, compa
   const pur = rows[0];
   if (!pur) return { restored: false };
 
-  const invoiceAmount = round2(num(pur.invoice_amount, 0));
-  const currentOs = round2(num(pur.outstanding_balance, 0));
+  const invoiceAmount = round(num(pur.invoice_amount, 0));
+  const currentOs = round(num(pur.outstanding_balance, 0));
   if (currentOs >= invoiceAmount - 0.005) {
     return { restored: false, reason: 'already_outstanding' };
   }
 
-  const newOs = round2(Math.min(invoiceAmount, currentOs + payAmount));
+  const newOs = round(Math.min(invoiceAmount, currentOs + payAmount));
   await client.query(
     `UPDATE ops.purchase_master
      SET outstanding_balance = $4, modified_at = NOW()

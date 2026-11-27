@@ -221,7 +221,7 @@ export async function syncSalesPostStatusFromPostedVouchers(pool, companyId, bra
      SET post_status = 'POSTED', modified_at = NOW()
      FROM accounts.voucher_master vm
      WHERE sm.company_id = $1
-       AND sm.branch_id = $2
+       AND ($2::bigint IS NULL OR sm.branch_id = $2) -- null = every branch
        AND vm.company_id = sm.company_id
        AND vm.branch_id = sm.branch_id
        AND vm.voucher_posted_id = sm.sales_id
@@ -229,14 +229,36 @@ export async function syncSalesPostStatusFromPostedVouchers(pool, companyId, bra
              'INVENTORYACCOUNTS', 'COUNTER-POS', 'SALON-POS'
            )
        AND UPPER(COALESCE(vm.post_status, 'PENDING')) = 'POSTED'
-       AND UPPER(COALESCE(sm.post_status, 'DRAFT')) <> 'POSTED'`,
+       AND UPPER(COALESCE(sm.post_status, 'DRAFT')) NOT IN ('POSTED', 'CANCELLED')`,
     [companyId, branchId],
   );
 }
 
-export async function listSales(pool, companyId, branchId, limit, offset) {
-  const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
+// Pay-mode names as stored by every POS / ERP screen (see report.repository BILL_MODE).
+const BILL_MODE_SQL = `UPPER(REPLACE(COALESCE(sm.payment_mode, ''), ' ', ''))`;
+const SPLIT_MODE_SQL = `UPPER(REPLACE(COALESCE(sps.pay_mode, ''), ' ', ''))`;
+const CARD_MODES = `'CARD', 'CREDITCARD', 'CC'`;
+const MULTI_MODES = `'MULTI', 'MULTIPAY', 'MULTIPAYMENT', 'SPLIT', 'SPLITPAY'`;
+
+/**
+ * @param {object} [opts]
+ * @param {boolean} [opts.includeReturns] also list RETURN bills (Sales List shows Sale + Return)
+ * @param {string|null} [opts.dateFrom] YYYY-MM-DD, validated by the service
+ * @param {string|null} [opts.dateTo]   YYYY-MM-DD, validated by the service
+ */
+export async function listSales(pool, companyId, branchId, limit, offset, opts = {}) {
+  const { includeReturns = false, dateFrom = null, dateTo = null } = opts;
+  // ponytail: a dated query may fetch up to 1000 bills so period totals add up; paginate server-side if stores outgrow it
+  const maxLim = dateFrom || dateTo ? 1000 : 200;
+  const lim = Math.min(Math.max(Number(limit) || 50, 1), maxLim);
   const off = Math.max(Number(offset) || 0, 0);
+  const params = [companyId, branchId];
+  // branchId null = every branch of the company (Sales List "All branches").
+  const where = ['sm.company_id = $1', '($2::bigint IS NULL OR sm.branch_id = $2)'];
+  if (!includeReturns) where.push(saleOnlyFilter('sm'));
+  if (dateFrom) { params.push(dateFrom); where.push(`sm.bill_date::date >= $${params.length}::date`); }
+  if (dateTo) { params.push(dateTo); where.push(`sm.bill_date::date <= $${params.length}::date`); }
+  params.push(lim, off);
   await syncSalesPostStatusFromPostedVouchers(pool, companyId, branchId);
   const { rows } = await pool.query(
     `SELECT sm.sales_id,
@@ -245,10 +267,12 @@ export async function listSales(pool, companyId, branchId, limit, offset) {
             sm.bill_no,
             sm.invoice_no,
             sm.entry_source,
+            to_jsonb(sm)->>'offline_bill_no' AS offline_bill_no, -- column from migration 138; NULL before it
             sm.bill_date,
             sm.bill_time,
             sm.payment_mode,
             sm.post_status AS sale_post_status,
+            sm.record_status,
             sm.transaction_type,
             sm.customer_id,
             cm.customer_code,
@@ -261,18 +285,66 @@ export async function listSales(pool, companyId, branchId, limit, offset) {
             sm.round_off_adjustment,
             sm.amount,
             sm.remarks,
+            -- Till cancel audit (migration 136; NULL before it). void_by holds the approver's staff_id.
+            to_jsonb(sm)->>'void_reason' AS void_reason,
+            -- void_at is a naive NOW() in the DB zone (UTC); tag the zone so the browser shows local time.
+            ((to_jsonb(sm)->>'void_at')::timestamp AT TIME ZONE current_setting('TimeZone')) AS void_at,
+            COALESCE(vst.staff_name, to_jsonb(sm)->>'void_by') AS void_by_name,
             sm.quotation_id,
             sm.delivery_order_id,
             sv.voucher_post_status,
             sv.voucher_master_id,
-            COALESCE(osb.outstanding_balance, 0)::numeric AS outstanding_balance
+            COALESCE(osb.outstanding_balance, 0)::numeric AS outstanding_balance,
+            -- Counter/salon bills store the close id in counter_close_status; restaurant bills store the close no.
+            CASE
+              WHEN cc.id IS NOT NULL THEN COALESCE(cc.close_no, 'Z-' || cc.id::text)
+              WHEN UPPER(COALESCE(NULLIF(TRIM(sm.counter_close_status), ''), 'PENDING')) = 'PENDING' THEN NULL
+              ELSE TRIM(sm.counter_close_status)
+            END AS counter_close_no,
+            NULLIF(TRIM(sm.counter_close_status), '') AS counter_close_status,
+            cref.card_ref_no,
+            stn.station_name,
+            -- Cash / Card per bill, same rule as the Sales Summary report: split rows win, else the bill's own mode.
+            CASE WHEN cref.split_rows > 0 THEN ABS(COALESCE(cref.sp_cash, 0))
+                 WHEN ${BILL_MODE_SQL} IN ('', 'CASH') THEN ABS(COALESCE(sm.amount, 0))
+                 WHEN ${BILL_MODE_SQL} IN (${MULTI_MODES}) THEN ABS(COALESCE(sm.cash_amount, 0))
+                 ELSE 0 END AS cash_amt,
+            CASE WHEN cref.split_rows > 0 THEN ABS(COALESCE(cref.sp_card, 0))
+                 WHEN ${BILL_MODE_SQL} IN (${CARD_MODES}) THEN ABS(COALESCE(sm.amount, 0))
+                 WHEN ${BILL_MODE_SQL} IN (${MULTI_MODES}) THEN ABS(COALESCE(sm.credit_card_amount, 0))
+                 ELSE 0 END AS card_amt
      FROM ops.sales_master sm
+     LEFT JOIN ops.counter_close cc
+       ON cc.company_id = sm.company_id
+      AND cc.id::text = TRIM(sm.counter_close_status)
+     LEFT JOIN LATERAL (
+       -- ref_no comes from the root migration tree; read via jsonb so older schemas don't break the list.
+       -- Card ref = refs on card splits only (a split bill's voucher no is not a card ref).
+       SELECT string_agg(DISTINCT NULLIF(TRIM(to_jsonb(sps)->>'ref_no'), ''), ', ')
+                FILTER (WHERE ${SPLIT_MODE_SQL} IN (${CARD_MODES})) AS card_ref_no,
+              COUNT(*)::int AS split_rows,
+              SUM(sps.bill_amount) FILTER (WHERE ${SPLIT_MODE_SQL} = 'CASH') AS sp_cash,
+              SUM(sps.bill_amount) FILTER (WHERE ${SPLIT_MODE_SQL} IN (${CARD_MODES})) AS sp_card
+       FROM ops.sales_payment_split sps
+       WHERE sps.company_id = sm.company_id
+         AND sps.sales_id = sm.sales_id
+         AND COALESCE((to_jsonb(sps)->>'is_cancelled')::boolean, false) = false
+     ) cref ON true
      LEFT JOIN biz.customer_master cm
        ON cm.company_id = sm.company_id
       AND cm.customer_id = sm.customer_id
      LEFT JOIN core.staff_master st
        ON st.company_id = sm.company_id
       AND st.staff_id = sm.staff_id
+     LEFT JOIN core.staff_master vst
+       ON vst.company_id = sm.company_id
+      AND vst.staff_id::text = to_jsonb(sm)->>'void_by'
+     LEFT JOIN LATERAL (
+       -- POS station the bill was rung on: its name is the counter (counter_no is 1 on unnumbered stations).
+       SELECT s.station_name FROM core.station_master s
+        WHERE s.company_id = sm.company_id AND s.station_id = sm.station_id
+        LIMIT 1
+     ) stn ON true
      LEFT JOIN LATERAL (
        SELECT vm.voucher_master_id,
               UPPER(COALESCE(vm.post_status, 'PENDING')) AS voucher_post_status
@@ -327,12 +399,10 @@ export async function listSales(pool, companyId, branchId, limit, offset) {
                 0
               )::numeric AS outstanding_balance
      ) osb ON true
-     WHERE sm.company_id = $1
-       AND sm.branch_id = $2
-       AND ${saleOnlyFilter('sm')}
+     WHERE ${where.join('\n       AND ')}
      ORDER BY sm.bill_date DESC, sm.sales_id DESC
-     LIMIT $3 OFFSET $4`,
-    [companyId, branchId, lim, off],
+     LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params,
   );
   return rows;
 }
@@ -375,4 +445,44 @@ export async function getLastCustomerSalePrice(
     params,
   );
   return rows[0] || null;
+}
+
+/** Sale lines of one product, newest first. branchId null = every branch (counters are branches). */
+export async function listProductSaleLines(pool, companyId, productId, branchId, limit) {
+  const params = [companyId, productId, limit];
+  let branchClause = '';
+  if (branchId != null) {
+    params.push(branchId);
+    branchClause = ` AND sm.branch_id = $${params.length}`;
+  }
+  const { rows } = await pool.query(
+    `SELECT sm.sales_id,
+            sm.bill_no,
+            sm.bill_date,
+            sm.branch_id,
+            bm.branch_name,
+            sm.entry_source,
+            cm.customer_name,
+            sc.qty,
+            sc.unit_price,
+            sc.line_total
+     FROM ops.sales_child sc
+     INNER JOIN ops.sales_master sm
+       ON sm.company_id = sc.company_id AND sm.sales_id = sc.sales_id
+     LEFT JOIN core.branch_master bm
+       ON bm.company_id = sm.company_id AND bm.branch_id = sm.branch_id
+     LEFT JOIN biz.customer_master cm
+       ON cm.company_id = sm.company_id AND cm.customer_id = sm.customer_id
+     WHERE sm.company_id = $1
+       AND sc.product_id = $2
+       AND ${saleOnlyFilter('sm')}
+       AND COALESCE(sm.record_status, 'ACTIVE') NOT IN ('CANCELLED', 'DELETED')${branchClause}
+     ORDER BY sm.bill_date DESC NULLS LAST,
+              sm.bill_time DESC NULLS LAST,
+              sm.sales_id DESC,
+              sc.sales_child_id DESC
+     LIMIT $3`,
+    params,
+  );
+  return rows;
 }

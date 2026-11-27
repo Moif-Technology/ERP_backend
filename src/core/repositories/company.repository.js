@@ -120,6 +120,17 @@ export async function updateCompanyProfile(pool, companyId, fields) {
   return rows[0] || null;
 }
 
+/** True once any sale, purchase or voucher exists — money decimals are then locked. */
+export async function hasMoneyTransactions(pool, companyId) {
+  const { rows } = await pool.query(
+    `SELECT EXISTS (SELECT 1 FROM ops.sales_master      WHERE company_id = $1)
+         OR EXISTS (SELECT 1 FROM ops.purchase_master   WHERE company_id = $1)
+         OR EXISTS (SELECT 1 FROM accounts.voucher_master WHERE company_id = $1) AS locked`,
+    [companyId]
+  );
+  return rows[0]?.locked === true;
+}
+
 export async function listBranchesForProfile(pool, companyId) {
   const { rows } = await pool.query(
     `SELECT branch_id, branch_code, branch_name, status

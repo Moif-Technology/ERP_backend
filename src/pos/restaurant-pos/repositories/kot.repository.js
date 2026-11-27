@@ -1,6 +1,7 @@
 /**
  * Data access for ops.kot_master + ops.kot_child (POS KOT).
  */
+import { moneyRounder } from '../../../utils/money.js';
 
 /** One table name even when the same table_id exists on station + physical branch. */
 const TABLE_NAME_JOIN = `
@@ -320,10 +321,6 @@ export async function updateKotMasterHeader(client, row) {
   );
 }
 
-function roundMoney(n) {
-  return Math.round(Number(n) * 100) / 100;
-}
-
 /**
  * Mainfrm.CalcTotal after child sums:
  *   no bill disc → tax/amount from lines
@@ -354,20 +351,21 @@ export async function updateKotMasterTotals(client, companyId, kotMasterId, modi
       : master?.tax1_rate_m ?? 0,
   );
 
+  const round = await moneyRounder(client, companyId);
   let tax1 = lineTax;
   let amount;
   if (disc > 0) {
     if (taxableSub > 0) {
       const discountAmt = disc > taxableSub ? taxableSub : disc;
-      const discountedTaxable = roundMoney(taxableSub - discountAmt);
-      tax1 = roundMoney(discountedTaxable * (taxPct / 100));
-      amount = roundMoney(discountedTaxable + tax1 + nontaxableSub + roundOff);
+      const discountedTaxable = round(taxableSub - discountAmt);
+      tax1 = round(discountedTaxable * (taxPct / 100));
+      amount = round(discountedTaxable + tax1 + nontaxableSub + roundOff);
     } else {
       tax1 = 0;
-      amount = roundMoney(sub - disc + roundOff);
+      amount = round(sub - disc + roundOff);
     }
   } else {
-    amount = roundMoney(sub + tax1 + roundOff);
+    amount = round(sub + tax1 + roundOff);
   }
 
   await client.query(

@@ -48,7 +48,7 @@ const DEFAULT_MODULE_DEFINITIONS = {
       'pos.product_search',
       'pos.payment_methods',
       'pos.settlement',
-      'pos.hold_bill',
+      'pos.order_list',
       'pos.price_enquiry',
       'pos.areas',
       'pos.tables',
@@ -289,9 +289,10 @@ async function validateAdminCanManageRole(db, authStaff, roleId) {
   if (adminSoftwareType === 'ERP') return true;
 
   // Get role's software type
+  // role_id repeats per company (defaults 1-8 everywhere) — scope to this tenant.
   const roleRes = await db.query(
-    'SELECT software_type FROM core.role_master WHERE role_id = $1',
-    [roleId]
+    'SELECT software_type FROM core.role_master WHERE role_id = $1 AND company_id = $2',
+    [roleId, Number(authStaff.company_id)]
   );
 
   if (roleRes.rows.length === 0) return false;

@@ -4,6 +4,7 @@ import * as branchRepo from '../../shared/repositories/branch.repository.js';
 import * as stockRepo from '../../shared/repositories/stock.repository.js';
 import { nextDocNo } from '../../shared/services/docSequence.service.js';
 import { auditUserName } from '../../shared/lib/auditUser.js';
+import { moneyRounder } from '../../utils/money.js';
 
 // product_log_entry.transaction_type for both legs; the sign of qty tells
 // out (-) of the source from in (+) to the destination.
@@ -31,10 +32,6 @@ function str(v, max) {
   if (v == null) return null;
   const s = String(v).trim();
   return s ? s.slice(0, max) : null;
-}
-
-function round2(n) {
-  return Math.round(n * 100) / 100;
 }
 
 function round3(n) {
@@ -116,8 +113,9 @@ function normalizeLines(rawLines) {
     if (!productId) throw httpError(400, `Line ${i + 1}: productId is required`);
     if (seen.has(productId)) throw httpError(400, `Line ${i + 1}: product is already on another line`);
     seen.add(productId);
+    // 0 allowed: end-of-day return line meaning "counted, none left" (Stock Discrepancy).
     const qty = round3(num(l.qty, 0));
-    if (!(qty > 0)) throw httpError(400, `Line ${i + 1}: qty must be greater than 0`);
+    if (!(qty >= 0)) throw httpError(400, `Line ${i + 1}: qty cannot be negative`);
     return { productId, qty, lineNotes: str(l.lineNotes ?? l.notes, 250) };
   });
 }
@@ -143,11 +141,12 @@ async function loadFull(conn, companyId, transferId) {
 
 /** Writes the detail lines with the source branch's current cost (refreshed again on post). */
 async function writeLines(client, { companyId, fromBranchId, transferId, lines, actor }) {
+  const round = await moneyRounder(client, companyId);
   let total = 0;
   for (const L of lines) {
     const inv = await repo.getInventoryRow(client, companyId, fromBranchId, L.productId);
     const cost = costOf(inv);
-    const lineTotal = round2(cost * L.qty);
+    const lineTotal = round(cost * L.qty);
     total += lineTotal;
     await repo.insertDetail(client, {
       companyId,
@@ -156,13 +155,13 @@ async function writeLines(client, { companyId, fromBranchId, transferId, lines, 
       transferId,
       productId: L.productId,
       qty: L.qty,
-      averageCost: round2(cost),
+      averageCost: round(cost),
       lineTotal,
       lineNotes: L.lineNotes,
       actor,
     });
   }
-  return round2(total);
+  return round(total);
 }
 
 export async function listTransfers(pool, query, authStaff) {
@@ -197,6 +196,26 @@ export async function getStockAtBranch(pool, query, authStaff) {
     qtyOnHand: inv ? num(inv.qty_on_hand, 0) : 0,
     averageCost: costOf(inv),
     hasInventoryRow: !!inv,
+  };
+}
+
+/** GET /stock-all — every product with qty > 0 at a branch (prefill "return all remaining"). */
+export async function listStockAtBranch(pool, query, authStaff) {
+  const companyId = companyOf(authStaff);
+  const branchId = posInt(query.fromBranchId ?? query.branchId);
+  if (!branchId) throw httpError(400, 'fromBranchId is required');
+  const rows = await repo.listInventoryAtBranch(pool, companyId, branchId);
+  return {
+    branchId,
+    lines: rows.map((r) => ({
+      productId: Number(r.product_id),
+      code: r.product_code,
+      barcode: r.barcode,
+      name: r.product_name,
+      unitName: r.unit_name,
+      qtyOnHand: num(r.qty_on_hand, 0),
+      averageCost: costOf(r),
+    })),
   };
 }
 
@@ -285,6 +304,7 @@ export async function postTransfer(pool, rawId, authStaff) {
     const lines = await repo.getDetails(client, companyId, docBranchId, transferId);
     if (!lines.length) throw httpError(400, 'Transfer has no lines');
 
+    const round = await moneyRounder(client, companyId);
     const shortages = [];
     const plan = [];
     for (const line of lines) {
@@ -300,7 +320,7 @@ export async function postTransfer(pool, rawId, authStaff) {
           required: qty,
         });
       }
-      plan.push({ line, productId, qty, cost: round2(costOf(inv)) });
+      plan.push({ line, productId, qty, cost: round(costOf(inv)) });
     }
     if (shortages.length) {
       const list = shortages.map((s) => `${s.productName} (available ${s.available}, need ${s.required})`).join('; ');
@@ -309,9 +329,10 @@ export async function postTransfer(pool, rawId, authStaff) {
 
     let total = 0;
     for (const { line, productId, qty, cost } of plan) {
-      const lineTotal = round2(cost * qty);
+      const lineTotal = round(cost * qty);
       total += lineTotal;
       await repo.setDetailCost(client, companyId, docBranchId, Number(line.transfer_detail_id), cost, lineTotal);
+      if (!qty) continue; // 0 line = count marker only, no stock moves
 
       await stockRepo.applyStockMovement(client, {
         companyId, branchId: fromBranchId, productId,
@@ -329,7 +350,7 @@ export async function postTransfer(pool, rawId, authStaff) {
       });
     }
 
-    await repo.setPosted(client, companyId, docBranchId, transferId, round2(total), actor);
+    await repo.setPosted(client, companyId, docBranchId, transferId, round(total), actor);
     return loadFull(client, companyId, transferId);
   });
 }
@@ -388,6 +409,7 @@ export async function cancelTransfer(pool, rawId, body, authStaff) {
       for (const line of lines) {
         const productId = Number(line.product_id);
         const qty = num(line.qty, 0);
+        if (!qty) continue;
         const cost = num(line.average_cost, 0);
         await stockRepo.applyStockMovement(client, {
           companyId, branchId: toBranchId, productId,

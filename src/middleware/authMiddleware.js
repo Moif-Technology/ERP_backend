@@ -16,14 +16,38 @@ const sessionKey = (staffPk) => `staffsess:${staffPk}`;
  * - station_id → software station; comes from JWT `sid` claim (POS device login)
  *                or from the station_master JOIN on the staff row (backoffice/restaurant)
  */
-function resolveStaffContext(staffRow, jwtSid = null) {
-  const physicalBranchId = staffRow.physical_branch_id ?? staffRow.branch_id;
+function resolveStaffContext(staffRow, jwtSid = null, sidBranchId = null) {
+  // A POS device token names its station (sid); that station's branch is the
+  // physical location, regardless of which branch the cashier is filed under.
+  // Without a sid, the legacy "station_id == staff.branch_id" join still applies,
+  // except for COUNTER_POS stations: those are enrolled devices under a branch,
+  // not branch mirrors, so the cashier's own branch is the location.
+  const legacyBranch = staffRow.station_type === 'COUNTER_POS' ? null : staffRow.physical_branch_id;
+  const physicalBranchId = sidBranchId ?? legacyBranch ?? staffRow.branch_id;
   const stationId = jwtSid ?? staffRow.station_id ?? staffRow.branch_id;
   return {
     ...staffRow,
     branch_id:  Number(physicalBranchId),
     station_id: Number(stationId),
   };
+}
+
+const stationBranchKey = (companyId, sid) => `stnbranch:${companyId}:${sid}`;
+
+/** Branch of the station named in a POS JWT (cached; falls back to null). */
+async function branchOfStation(companyId, sid) {
+  if (sid == null || companyId == null) return null;
+  const key = stationBranchKey(companyId, sid);
+  const cached = await cacheGet(key);
+  if (cached) return Number(cached);
+  const { rows } = await pool.query(
+    `SELECT branch_id FROM core.station_master
+     WHERE company_id = $1 AND station_id = $2 AND is_deleted = FALSE LIMIT 1`,
+    [companyId, sid],
+  );
+  const branchId = rows[0]?.branch_id != null ? Number(rows[0].branch_id) : null;
+  if (branchId != null) await cacheSet(key, String(branchId), SESSION_TTL_SECONDS);
+  return branchId;
 }
 
 /** Drop a cached session. Call after staff/role/permission changes + logout. */
@@ -69,7 +93,8 @@ export async function authMiddleware(req, res, next) {
       '/api/products',
       '/api/customers',
     ];
-    const POS_ALLOWED_EXACT = ['/api/app-parameters/gvtax', '/api/parameters/POS', '/api/auth/logout'];
+    // /api/auth/access/* = the caller's own feature flags, polled so superadmin toggles reach open tills.
+    const POS_ALLOWED_EXACT = ['/api/app-parameters/gvtax', '/api/parameters/POS', '/api/auth/logout', '/api/auth/access/'];
     // Compare against the PATH only. req.originalUrl carries the query string,
     // so matching a catalogue route needs the '?' stripped first
     // (e.g. '/api/products?groupId=1').
@@ -93,7 +118,7 @@ export async function authMiddleware(req, res, next) {
         return res.status(401).json({ message: 'Session expired' });
       }
       req.authStaff = {
-        ...resolveStaffContext(staffRow, jwtSid),
+        ...resolveStaffContext(staffRow, jwtSid, await branchOfStation(staffRow.company_id, jwtSid)),
         permissionSet:  new Set(staffRow.permission_codes || []),
         enabledFeatures: new Set(staffRow.feature_codes   || []),
       };
@@ -157,7 +182,7 @@ export async function authMiddleware(req, res, next) {
     const sessionData = { ...staffRow, permission_codes, feature_codes, access };
     await cacheSet(sessionKey(staffPk), JSON.stringify(sessionData), SESSION_TTL_SECONDS);
     req.authStaff = {
-      ...resolveStaffContext(staffRow, jwtSid),
+      ...resolveStaffContext(staffRow, jwtSid, await branchOfStation(staffRow.company_id, jwtSid)),
       permissionSet:  new Set(permission_codes),
       enabledFeatures: new Set(feature_codes),
     };

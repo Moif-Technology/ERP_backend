@@ -27,8 +27,8 @@ function mapCustomer(row) {
  * (debit − credit) per customer. Falls back to `credit_balance` field if the
  * voucher tables are missing on legacy DBs.
  */
-export async function searchCustomers(pool, companyId, search, limit = 40) {
-  const cap = Math.min(Math.max(Number(limit) || 40, 1), 200);
+export async function searchCustomers(pool, companyId, search, limit = 40, maxCap = 200) {
+  const cap = Math.min(Math.max(Number(limit) || 40, 1), maxCap);
   const q = String(search || '').trim();
   const params = [companyId];
   let searchSql = '';

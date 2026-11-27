@@ -10,6 +10,7 @@ branchRouter.use(authMiddleware);
 branchRouter.get('/', requireAnyFeature([
   'core.users', 'core.branches', 'backoffice.staff',
   'backoffice.reports', 'hr.reports', 'crm.reports', 'garage.reports',
+  'asset.register', 'asset.movements', 'asset.reports',
 ]), branchController.listBranches);
 branchRouter.post('/',          requireAnyFeature(['core.users']), branchController.createBranch);
 branchRouter.patch('/:branchId', requireAnyFeature(['core.users']), branchController.updateBranch);

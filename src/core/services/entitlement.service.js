@@ -162,6 +162,9 @@ const FEATURE_DEPS = {
   'accounts.reports':          ['accounts', 'backoffice.accounts'],
   'accounts.dashboard':        ['accounts'],
 
+  // Asset scan-out picks a customer (rent-out)
+  'asset.movements':           ['core.customers'],
+
   // POS needs customer + product lookups
   'pos.billing':               ['core.customers', 'core.products'],
   'pos.settlement':            ['core.customers'],

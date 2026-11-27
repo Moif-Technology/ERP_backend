@@ -6,9 +6,9 @@ import { PM, normalizeBillPaymentMode } from '../utils/paymentModes.js';
  * Search customers for the logged-in counter's company.
  * Customers are company-scoped (not branch-scoped) — same as VB CustomerLookupFrm.
  */
-export async function searchCustomers(authStaff, q, limit = 30) {
+export async function searchCustomers(authStaff, q, limit = 30, maxCap = 200) {
   const companyId = Number(authStaff.company_id);
-  const customers = await customerRepo.searchCustomers(pool, companyId, q, limit);
+  const customers = await customerRepo.searchCustomers(pool, companyId, q, limit, maxCap);
 
   return customers.map(c => ({
     customerId:    c.customerId,

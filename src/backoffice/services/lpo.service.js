@@ -4,6 +4,7 @@ import * as lpoRepo from '../repositories/lpo.repository.js';
 import * as supplierRepo from '../repositories/supplier.repository.js';
 import { nextDocNo } from '../../shared/services/docSequence.service.js';
 import { actorStaffPk } from '../../utils/actorStaff.js';
+import { getCompanyDecimals, roundTo } from '../../utils/money.js';
 
 function parseBranchId(raw) {
   const n = Number(raw);
@@ -53,7 +54,7 @@ function mapMasterToApi(row) {
   };
 }
 
-function mapChildToApi(row) {
+function mapChildToApi(row, dp = 2) {
   const subRaw = row.subtotal_amount != null ? row.subtotal_amount : row.sub_total;
   const discRaw = row.item_discount != null ? row.item_discount : row.discount;
   const vatAmt = row.vat_amount != null ? row.vat_amount : row.input_tax_1_amount;
@@ -62,7 +63,7 @@ function mapChildToApi(row) {
   const lineFromCols =
     row.line_total != null
       ? row.line_total
-      : round2(subN + vatN);
+      : roundTo(subN + vatN, dp);
   return {
     lpoChildId: Number(row.lpo_child_id),
     productId: Number(row.product_id),
@@ -143,13 +144,15 @@ export async function getLpo(pool, authStaff, lpoMasterId) {
     err.status = 404;
     throw err;
   }
+  const dp = await getCompanyDecimals(pool, companyId);
   return {
     lpo: mapMasterToApi(full.master),
-    lines: (full.children || []).map(mapChildToApi),
+    lines: (full.children || []).map((r) => mapChildToApi(r, dp)),
   };
 }
 
-function normalizeLpoLines(bodyLines) {
+function normalizeLpoLines(bodyLines, dp = 2) {
+  const round = (v) => roundTo(v, dp);
   const raw = Array.isArray(bodyLines) ? bodyLines : [];
   const normalized = [];
   let sumLineTotal = 0;
@@ -170,17 +173,17 @@ function normalizeLpoLines(bodyLines) {
       err.status = 400;
       throw err;
     }
-    const unit = round2(num(L.unitCost ?? L.unitPrice, 0) > 0 ? num(L.unitCost ?? L.unitPrice) : num(L.baseCost, 0));
+    const unit = round(num(L.unitCost ?? L.unitPrice, 0) > 0 ? num(L.unitCost ?? L.unitPrice) : num(L.baseCost, 0));
     if (unit <= 0) {
       const err = new Error(`Line ${i + 1}: unit cost is required`);
       err.status = 400;
       throw err;
     }
-    const subL = round2(num(L.subTotal ?? L.subtotalAmount, 0));
-    const taxAmt = round2(num(L.vatAmount ?? L.vatAmt, 0));
-    const lt = round2(num(L.lineTotal ?? L.total, subL + taxAmt));
-    const gross = round2(qty * unit);
-    const itemDiscount = round2(Math.max(0, gross - subL));
+    const subL = round(num(L.subTotal ?? L.subtotalAmount, 0));
+    const taxAmt = round(num(L.vatAmount ?? L.vatAmt, 0));
+    const lt = round(num(L.lineTotal ?? L.total, subL + taxAmt));
+    const gross = round(qty * unit);
+    const itemDiscount = round(Math.max(0, gross - subL));
     const discPct = round2(num(L.discPercent ?? L.discountPercentage, 0));
     const vatPct = round2(num(L.vatPercent ?? L.vatPct, 0));
 
@@ -201,7 +204,7 @@ function normalizeLpoLines(bodyLines) {
       lineTotal: lt,
       focQty: Math.max(0, num(L.foc ?? L.focQty, 0)),
       packQty: Math.max(0.0001, num(L.packQty, 1)),
-      baseCost: round2(num(L.baseCost, unit)),
+      baseCost: round(num(L.baseCost, unit)),
       discPercent: discPct,
       vatPercent: vatPct,
       vatAmount: taxAmt,
@@ -210,18 +213,18 @@ function normalizeLpoLines(bodyLines) {
 
   return {
     lines: normalized,
-    sumLineTotal: round2(sumLineTotal),
-    sumSub: round2(sumSub),
-    sumTax: round2(sumTax),
+    sumLineTotal: round(sumLineTotal),
+    sumSub: round(sumSub),
+    sumTax: round(sumTax),
   };
 }
 
 function buildMasterPayload(body, ctx) {
-  const { companyId, branchId, lpoMasterId, supplierId, lpoDate, sumSub, sumLineTotal, staffId } = ctx;
+  const { companyId, branchId, lpoMasterId, supplierId, lpoDate, sumSub, sumLineTotal, staffId, dp = 2 } = ctx;
 
-  const headerDisc = round2(num(body.discountAmount ?? body.headerDiscount, 0));
-  const expectedAfterHeader = round2(sumLineTotal - headerDisc);
-  const netClient = round2(num(body.netAmount, expectedAfterHeader));
+  const headerDisc = roundTo(num(body.discountAmount ?? body.headerDiscount, 0), dp);
+  const expectedAfterHeader = roundTo(sumLineTotal - headerDisc, dp);
+  const netClient = roundTo(num(body.netAmount, expectedAfterHeader), dp);
   if (netClient <= 0) {
     const err = new Error('netAmount must be > 0');
     err.status = 400;
@@ -290,7 +293,8 @@ export async function createLpo(pool, body, authStaff) {
     throw err;
   }
 
-  const { lines, sumLineTotal, sumSub } = normalizeLpoLines(body.lines);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const { lines, sumLineTotal, sumSub } = normalizeLpoLines(body.lines, dp);
   if (!lines.length) {
     const err = new Error('At least one line is required');
     err.status = 400;
@@ -331,6 +335,7 @@ export async function createLpo(pool, body, authStaff) {
       sumSub,
       sumLineTotal,
       staffId,
+      dp,
     });
     // Use auto-generated lpo_no unless caller explicitly provided one.
     const callerLpoNo = (String(body.lpoNo ?? body.lpo_no ?? '')).trim().replace(/\D/g, '');
@@ -388,7 +393,7 @@ export async function createLpo(pool, body, authStaff) {
     const full = await lpoRepo.getLpoWithLines(client, companyId, lpoMasterId);
     return {
       lpo: mapMasterToApi(full.master),
-      lines: (full.children || []).map(mapChildToApi),
+      lines: (full.children || []).map((r) => mapChildToApi(r, dp)),
     };
   });
 }
@@ -434,7 +439,8 @@ export async function updateLpo(pool, body, authStaff, lpoMasterIdParam) {
     throw err;
   }
 
-  const { lines, sumLineTotal, sumSub } = normalizeLpoLines(body.lines);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const { lines, sumLineTotal, sumSub } = normalizeLpoLines(body.lines, dp);
   if (!lines.length) {
     const err = new Error('At least one line is required');
     err.status = 400;
@@ -468,6 +474,7 @@ export async function updateLpo(pool, body, authStaff, lpoMasterIdParam) {
       sumSub,
       sumLineTotal,
       staffId,
+      dp,
     });
 
     try {
@@ -522,7 +529,7 @@ export async function updateLpo(pool, body, authStaff, lpoMasterIdParam) {
     const full = await lpoRepo.getLpoWithLines(client, companyId, lpoMasterId);
     return {
       lpo: mapMasterToApi(full.master),
-      lines: (full.children || []).map(mapChildToApi),
+      lines: (full.children || []).map((r) => mapChildToApi(r, dp)),
     };
   });
 }

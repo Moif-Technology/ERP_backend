@@ -3,6 +3,7 @@
  * Pack-qty split matches UniqueMultiProductID / PackQty Desc / remainder Mod.
  */
 import * as repo from '../repositories/inventoryReport.repository.js';
+import { moneyRounder } from '../../../utils/money.js';
 
 function num(v, d = 0) {
   const n = Number(v);
@@ -39,7 +40,7 @@ function productWiseQty(balQty, packQty) {
   return { qty: Math.trunc(bal / pack), remainder: bal % pack };
 }
 
-function splitPackQty(rawRows, costType, supplierWise) {
+function splitPackQty(rawRows, costType, supplierWise, round) {
   const useLast = String(costType ?? '') === 'LastPurchaseCost';
   const rows = [];
   let uniqueId = null;
@@ -56,8 +57,8 @@ function splitPackQty(rawRows, costType, supplierWise) {
     const split = productWiseQty(balQty, packQty);
     balQty = split.remainder;
 
-    const unitCost = money(useLast ? r.last_purchase_cost : r.average_cost);
-    const unitPrice = money(r.unit_price);
+    const unitCost = round(useLast ? r.last_purchase_cost : r.average_cost);
+    const unitPrice = round(r.unit_price);
     const qty = split.qty;
     const subSubGroup = supplierWise
       ? String(r.supplier_name ?? '')
@@ -80,7 +81,7 @@ function splitPackQty(rawRows, costType, supplierWise) {
       packQty,
       qty: onHand,
       productWiseQty: qty,
-      amount: money(qty * unitCost),
+      amount: round(qty * unitCost),
       location: String(r.location_code ?? ''),
     });
   }
@@ -172,7 +173,8 @@ export async function buildInventoryReport(pool, query, authStaff) {
     repo.companyHeadings(pool, companyId, authStaff),
   ]);
 
-  const rows = splitPackQty(raw, costType, supplierWise);
+  const round = await moneyRounder(pool, companyId);
+  const rows = splitPackQty(raw, costType, supplierWise, round);
   const totals = rows.reduce(
     (acc, r) => {
       acc.count += 1;
@@ -182,7 +184,7 @@ export async function buildInventoryReport(pool, query, authStaff) {
     },
     { count: 0, qty: 0, amount: 0 },
   );
-  totals.amount = money(totals.amount);
+  totals.amount = round(totals.amount);
 
   const heading3 = `Inventory Report As On ${reportDate()} With ${
     costType === 'LastPurchaseCost' ? 'Last Purchase Cost' : 'Average Cost'

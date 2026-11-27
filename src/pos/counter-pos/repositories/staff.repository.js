@@ -77,6 +77,28 @@ export async function findActiveStaffByIdWithPin(pool, companyId, staffPk) {
   return rows[0] ?? null;
 }
 
+/**
+ * Staff who may approve on the till: Admin role (1) or a role holding any of `permissionCodes`
+ * (one POS feature's actions), with a PIN set. Admins first. For "Admin or supervisor PIN".
+ */
+export async function findApproverCandidates(pool, companyId, permissionCodes, limit) {
+  const { rows } = await pool.query(
+    `SELECT s.staff_id, s.staff_name, s.role_id, s.staff_pin
+     FROM core.staff_master s
+     WHERE s.company_id = $1
+       AND s.record_status = 'ACTIVE'
+       AND s.staff_pin IS NOT NULL
+       AND (s.role_id = 1 OR EXISTS (
+             SELECT 1 FROM core.role_permission rp
+             WHERE rp.company_id = s.company_id AND rp.role_id = s.role_id
+               AND rp.permission_code = ANY($2::text[]) AND rp.is_allowed = TRUE))
+     ORDER BY (s.role_id = 1) DESC, s.staff_id
+     LIMIT $3`,
+    [companyId, permissionCodes, limit],
+  );
+  return rows;
+}
+
 /** Load all active staff with their PIN hashes for PIN-only login (legacy fallback). */
 export async function findAllActiveStaffForCompany(pool, companyId) {
   const { rows } = await pool.query(

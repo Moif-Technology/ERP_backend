@@ -2,10 +2,17 @@ import { pool } from '../../../config/db.js';
 import * as productRepo from '../repositories/product.repository.js';
 
 /**
+ * Superadmin POS toggle "Sell only transferred stock" (pos.transfer_stock_only).
+ * Off — the default, also when the flag is absent — means every company product
+ * sells at every counter; on means only what was transferred into the branch.
+ */
+export const sellsWholeCatalog = (access) => access?.features?.['pos.transfer_stock_only'] !== true;
+
+/**
  * Lookup a single product by barcode (or product_code) for the logged-in counter's
  * company + branch. Returns a POS-ready shape.
  */
-export async function searchByBarcode(authStaff, barcode) {
+export async function searchByBarcode(authStaff, barcode, access) {
   const term = String(barcode || '').trim();
   if (!term) {
     const err = new Error('barcode is required');
@@ -16,10 +23,12 @@ export async function searchByBarcode(authStaff, barcode) {
   const companyId = Number(authStaff.company_id);
   const branchId  = Number(authStaff.branch_id);
 
+  const catalogAll = sellsWholeCatalog(access);
+
   // Try barcode first, fall back to product_code
-  let p = await productRepo.searchProduct(pool, companyId, branchId, { barcode: term });
+  let p = await productRepo.searchProduct(pool, companyId, branchId, { barcode: term, catalogAll });
   if (!p) {
-    p = await productRepo.searchProduct(pool, companyId, branchId, { productCode: term });
+    p = await productRepo.searchProduct(pool, companyId, branchId, { productCode: term, catalogAll });
   }
 
   if (!p) {
@@ -53,18 +62,20 @@ function mapPosProduct(p, fallbackBarcode = '') {
   };
 }
 
-export async function lookupProducts(authStaff, { q, maxPrice, groupId }) {
+export async function lookupProducts(authStaff, { q, maxPrice, groupId }, access) {
   const companyId = Number(authStaff.company_id);
   const branchId  = Number(authStaff.branch_id);
-  const products  = await productRepo.lookupProducts(pool, companyId, branchId, { q, maxPrice, groupId });
+  const products  = await productRepo.lookupProducts(pool, companyId, branchId, {
+    q, maxPrice, groupId, catalogAll: sellsWholeCatalog(access),
+  });
   return products.map(p => mapPosProduct(p));
 }
 
 
 /** Full product list for the terminal's offline cache (same shape as search/lookup). */
-export async function productSnapshot(authStaff) {
+export async function productSnapshot(authStaff, access) {
   const companyId = Number(authStaff.company_id);
   const branchId  = Number(authStaff.branch_id);
-  const products  = await productRepo.listAllProducts(pool, companyId, branchId);
+  const products  = await productRepo.listAllProducts(pool, companyId, branchId, sellsWholeCatalog(access));
   return products.map(p => mapPosProduct(p));
 }

@@ -32,6 +32,8 @@ reportRouter.get('/outstanding-lpo', reportController.outstandingLPO);
 // Stock
 reportRouter.get('/stock-summary', reportController.stockSummary);
 reportRouter.get('/stock-ledger', reportController.stockLedger);
+reportRouter.get('/shop-reconciliation', reportController.shopReconciliation);
+reportRouter.get('/stock-discrepancy', reportController.stockDiscrepancy);
 reportRouter.get('/recipe-transactions', reportController.recipeTransactions);
 reportRouter.get('/reorder', reportController.reorder);
 reportRouter.get('/inventory-reconciliation', reportController.inventoryReconciliation);

@@ -129,6 +129,11 @@ export async function getPendingSummary(pool, { companyId, stationId, counterNo,
        COALESCE(SUM(CASE WHEN amount > 0 AND COALESCE(transaction_type, '') <> 'RETURN' THEN discount_amount     ELSE 0 END), 0)  AS total_discount,
        COALESCE(SUM(CASE WHEN amount > 0 AND COALESCE(transaction_type, '') <> 'RETURN' THEN round_off_adjustment ELSE 0 END), 0) AS total_round_off,
        COALESCE(SUM(CASE WHEN amount > 0 AND COALESCE(transaction_type, '') <> 'RETURN' THEN tax_1_amount        ELSE 0 END), 0)  AS total_tax,
+       COALESCE(SUM(CASE
+         WHEN transaction_type = 'RETURN' AND amount > 0 THEN ABS(tax_1_amount)
+         WHEN amount < 0 THEN ABS(tax_1_amount)
+         ELSE 0
+       END), 0) AS total_refund_tax,
        COALESCE(SUM(CASE WHEN amount > 0 AND COALESCE(transaction_type, '') <> 'RETURN' THEN amount              ELSE 0 END), 0)  AS gross_amount,
        COALESCE((
          SELECT SUM(CASE WHEN transaction_type = 'RETURN' THEN 0 ELSE tip_amt END)
@@ -160,7 +165,7 @@ export async function getPendingSummary(pool, { companyId, stationId, counterNo,
   );
   return rows[0] ?? {
     total_cash: 0, cash_sales: 0, cash_refund: 0, total_credit: 0, total_card: 0, total_online: 0, total_voucher: 0,
-    total_discount: 0, item_discount_total: 0, total_round_off: 0, total_tax: 0, gross_amount: 0,
+    total_discount: 0, item_discount_total: 0, total_round_off: 0, total_tax: 0, total_refund_tax: 0, gross_amount: 0,
     total_tip: 0, total_cash_tip: 0, total_card_tip: 0,
     total_refund: 0, bill_count: 0, cash_bill_count: 0, credit_bill_count: 0,
     card_bill_count: 0, multi_bill_count: 0, compliment_bill_count: 0,
@@ -645,6 +650,56 @@ export async function insertCounterClose(client, data) {
   }
 }
 
+/** Card counted at close (migration 141). Skipped if the columns are not there yet. */
+export async function saveCloseCard(client, { companyId, closeId, cardToBeCollected, collectedCard, cardDifference }) {
+  try {
+    await client.query('SAVEPOINT counter_close_card');
+    await client.query(
+      `UPDATE ops.counter_close
+          SET card_to_be_collected = $3, collected_card = $4, card_difference = $5
+        WHERE company_id = $1 AND id = $2`,
+      [companyId, closeId, cardToBeCollected, collectedCard, cardDifference],
+    );
+    await client.query('RELEASE SAVEPOINT counter_close_card');
+  } catch (e) {
+    if (e.code !== '42703') throw e;
+    await client.query('ROLLBACK TO SAVEPOINT counter_close_card');
+  }
+}
+
+/** Tax on return bills at close (migration 150). Skipped if the column is not there yet. */
+export async function saveCloseRefundTax(client, { companyId, closeId, totalRefundTax }) {
+  try {
+    await client.query('SAVEPOINT counter_close_refund_tax');
+    await client.query(
+      `UPDATE ops.counter_close SET total_refund_tax = $3
+        WHERE company_id = $1 AND id = $2`,
+      [companyId, closeId, totalRefundTax],
+    );
+    await client.query('RELEASE SAVEPOINT counter_close_refund_tax');
+  } catch (e) {
+    if (e.code !== '42703') throw e;
+    await client.query('ROLLBACK TO SAVEPOINT counter_close_refund_tax');
+  }
+}
+
+/** Cash counted by note at close (migration 145). Skipped, with a warning, if the column is not there yet. */
+export async function saveCloseDenoms(client, { companyId, closeId, cashDenoms }) {
+  try {
+    await client.query('SAVEPOINT counter_close_denoms');
+    await client.query(
+      `UPDATE ops.counter_close SET cash_denoms = $3::jsonb
+        WHERE company_id = $1 AND id = $2`,
+      [companyId, closeId, JSON.stringify(cashDenoms)],
+    );
+    await client.query('RELEASE SAVEPOINT counter_close_denoms');
+  } catch (e) {
+    if (e.code !== '42703') throw e;
+    await client.query('ROLLBACK TO SAVEPOINT counter_close_denoms');
+    console.warn('[counter-close] cash_denoms column missing — run migration 145; denominations not saved');
+  }
+}
+
 /** Mark all PENDING sales for this session as closed with the close record id */
 export async function markSalesAsClosed(client, { companyId, stationId, counterNo, staffId, closeId, allStaff = false }) {
   const params = [String(closeId), companyId, stationId, counterNo];
@@ -911,8 +966,9 @@ export async function getCloseHistory(pool, {
 
   const fullSql = `
     SELECT cc.id, cc.close_no, cc.report_type, cc.close_date, cc.counter_no,
-           cc.total_cash, cc.total_credit, cc.total_card, cc.gross_amount,
+           cc.total_cash, cc.total_credit, cc.total_card, cc.gross_amount, cc.total_refund,
            cc.cash_to_be_collected, cc.collected_cash, cc.cash_difference,
+           cc.card_to_be_collected, cc.collected_card, cc.card_difference,
            cc.bill_count, cc.start_bill_no, cc.end_bill_no,
            cc.credit_receipt_cash, cc.credit_receipt_card, cc.credit_receipt_count,
            st.staff_name,
@@ -932,7 +988,7 @@ export async function getCloseHistory(pool, {
     if (e.code !== '42703') throw e;
     const { rows } = await pool.query(
       `SELECT cc.id, cc.close_no, cc.report_type, cc.close_date, cc.counter_no,
-              cc.total_cash, cc.total_credit, cc.total_card, cc.gross_amount,
+              cc.total_cash, cc.total_credit, cc.total_card, cc.gross_amount, cc.total_refund,
               cc.cash_to_be_collected, cc.collected_cash, cc.cash_difference,
               cc.bill_count, cc.start_bill_no, cc.end_bill_no,
               st.staff_name,
@@ -961,11 +1017,30 @@ export async function getCloseById(pool, { companyId, closeId }) {
 }
 
 /**
+ * The POS station a close was taken on (its name is the counter people know) and that
+ * station's branch. station_id comes from the terminal's enrolment, so it is reliable;
+ * cc.branch_id on older closes came from the cashier's branch and can be wrong.
+ */
+const CLOSE_STATION_JOIN = `
+       LEFT JOIN LATERAL (
+         SELECT s.station_name, s.branch_id
+           FROM core.station_master s
+          WHERE s.company_id = cc.company_id AND s.station_id = cc.station_id
+          LIMIT 1
+       ) stn ON TRUE
+       LEFT JOIN core.branch_master loc
+         ON loc.company_id = cc.company_id AND loc.branch_id = COALESCE(stn.branch_id, cc.branch_id)`;
+const CLOSE_STATION_COLS = `stn.station_name,
+            COALESCE(stn.branch_id, cc.branch_id) AS location_branch_id,
+            loc.branch_name AS location_name`;
+
+/**
  * ERP admin: counter closes across stations / counters / cashiers.
+ * branchId filters on the close's station branch (see CLOSE_STATION_JOIN).
  * billNo: only the close that contains that bill (sales_id = printed bill digits).
  */
 export async function listClosesAdmin(pool, {
-  companyId, stationId = null, counterNo = null, staffId = null,
+  companyId, branchId = null, stationId = null, counterNo = null, staffId = null,
   dateFrom = null, dateTo = null, billNo = null, reportType = null, limit,
 }) {
   const lim = Math.min(Math.max(Number(limit) || 200, 1), 500);
@@ -973,6 +1048,7 @@ export async function listClosesAdmin(pool, {
   const where = ['cc.company_id = $1'];
   const add = (sql, v) => { params.push(v); where.push(sql.replace('?', `$${params.length}`)); };
 
+  if (branchId != null) add('COALESCE(stn.branch_id, cc.branch_id) = ?', branchId);
   if (stationId != null) add('cc.station_id = ?', stationId);
   if (counterNo != null) add('cc.counter_no = ?', counterNo);
   if (staffId != null) add('cc.staff_id = ?', staffId);
@@ -991,12 +1067,14 @@ export async function listClosesAdmin(pool, {
   const { rows } = await pool.query(
     `SELECT cc.*,
             st.staff_name,
+            ${CLOSE_STATION_COLS},
             COALESCE(rc.receipt_cash, 0)  AS linked_receipt_cash,
             COALESCE(rc.receipt_card, 0)  AS linked_receipt_card,
             COALESCE(rc.receipt_count, 0) AS linked_receipt_count
        FROM ops.counter_close cc
        LEFT JOIN core.staff_master st
          ON st.company_id = cc.company_id AND st.staff_id = cc.staff_id
+       ${CLOSE_STATION_JOIN}
        ${RECEIPT_LATERAL_JOIN}
       WHERE ${where.join(' AND ')}
       ORDER BY cc.close_date DESC, cc.id DESC
@@ -1009,12 +1087,93 @@ export async function listClosesAdmin(pool, {
 /** Single close with cashier name (ERP admin detail). */
 export async function getCloseByIdWithStaff(pool, { companyId, closeId }) {
   const { rows } = await pool.query(
-    `SELECT cc.*, st.staff_name
+    `SELECT cc.*, st.staff_name, ${CLOSE_STATION_COLS}
        FROM ops.counter_close cc
        LEFT JOIN core.staff_master st
          ON st.company_id = cc.company_id AND st.staff_id = cc.staff_id
+       ${CLOSE_STATION_JOIN}
       WHERE cc.company_id = $1 AND cc.id = $2`,
     [companyId, closeId],
   );
   return rows[0] ?? null;
+}
+
+/**
+ * ERP admin: tender breakdown per close, from the bills it closed.
+ * Counter/salon bills carry the close id in counter_close_status; restaurant bills carry close_no.
+ * Split rows win; MULTI bills without splits fall back to cash/card/credit columns.
+ * Returns are netted. Rows: close_id, pay_mode, bill_count, amount,
+ * return_bills (return bills in the whole close, repeated on each of its rows).
+ */
+export async function getTenderTotalsForCloses(pool, { companyId, closes }) {
+  if (!closes?.length) return [];
+  const { rows } = await pool.query(
+    `WITH keys AS (
+       SELECT t.close_id, t.close_id::text AS link, NULL::bigint AS station_id
+         FROM unnest($2::bigint[]) AS t(close_id)
+       UNION ALL
+       SELECT t.close_id, TRIM(t.close_no), t.station_id
+         FROM unnest($2::bigint[], $3::text[], $4::bigint[]) AS t(close_id, close_no, station_id)
+        WHERE TRIM(COALESCE(t.close_no, '')) <> ''
+     ),
+     bills AS (
+       SELECT k.close_id, sm.sales_id, sm.payment_mode, sm.amount,
+              sm.cash_amount, sm.credit_card_amount, sm.credit_amount,
+              (UPPER(COALESCE(sm.transaction_type, '')) IN ('RETURN', 'R') OR sm.amount < 0) AS is_return
+         FROM keys k
+         JOIN ops.sales_master sm
+           ON sm.company_id = $1
+          AND TRIM(sm.counter_close_status) = k.link
+          AND (k.station_id IS NULL OR sm.station_id = k.station_id)
+        WHERE COALESCE(sm.post_status, '') <> 'CANCELLED'
+     ),
+     splits AS (
+       SELECT b.close_id, b.sales_id, b.is_return, sps.pay_mode AS mode, sps.bill_amount AS amt
+         FROM bills b
+         JOIN ops.sales_payment_split sps
+           ON sps.company_id = $1 AND sps.sales_id = b.sales_id
+          AND COALESCE(sps.is_cancelled, FALSE) = FALSE
+     ),
+     tenders AS (
+       SELECT * FROM splits
+       UNION ALL
+       SELECT b.close_id, b.sales_id, b.is_return, v.mode, v.amt
+         FROM bills b
+         CROSS JOIN LATERAL (
+           SELECT * FROM (VALUES
+             ('CASH', b.cash_amount), ('CARD', b.credit_card_amount), ('CREDIT', b.credit_amount)
+           ) m(mode, amt)
+            WHERE UPPER(REGEXP_REPLACE(COALESCE(b.payment_mode, ''), '[\s_-]+', '', 'g'))
+                  IN ('MULTI', 'MULTIPAYMENT', 'SPLIT', 'SPLITPAY')
+           UNION ALL
+           SELECT b.payment_mode, b.amount
+            WHERE UPPER(REGEXP_REPLACE(COALESCE(b.payment_mode, ''), '[\s_-]+', '', 'g'))
+                  NOT IN ('MULTI', 'MULTIPAYMENT', 'SPLIT', 'SPLITPAY')
+         ) v
+        WHERE NOT EXISTS (SELECT 1 FROM splits s WHERE s.sales_id = b.sales_id)
+     ),
+     norm AS (
+       SELECT close_id, sales_id,
+              CASE WHEN is_return THEN -ABS(COALESCE(amt, 0)) ELSE COALESCE(amt, 0) END AS amt,
+              UPPER(REGEXP_REPLACE(COALESCE(mode, ''), '[\s_-]+', '', 'g')) AS key,
+              UPPER(TRIM(COALESCE(mode, ''))) AS label
+         FROM tenders
+     )
+     SELECT close_id,
+            CASE
+              WHEN key IN ('CARD', 'CREDITCARD') THEN 'CARD'
+              WHEN key IN ('COMPLIMENT', 'COMPLIMENTARY') THEN 'COMPLIMENT'
+              WHEN key = '' THEN 'OTHER'
+              ELSE label
+            END AS pay_mode,
+            COUNT(DISTINCT sales_id)::INT AS bill_count,
+            SUM(amt) AS amount,
+            (SELECT COUNT(*) FROM bills b WHERE b.close_id = norm.close_id AND b.is_return)::INT AS return_bills
+       FROM norm
+      WHERE amt <> 0
+      GROUP BY 1, 2
+      ORDER BY 1, 2`,
+    [companyId, closes.map((c) => c.id), closes.map((c) => c.close_no ?? ''), closes.map((c) => c.station_id ?? null)],
+  );
+  return rows;
 }

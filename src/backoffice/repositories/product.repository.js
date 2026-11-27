@@ -168,6 +168,7 @@ export async function insertProductInventory(client, params) {
     inputTax1Rate,
     outputTax1Amount,
     outputTax1Rate,
+    priceWithVat,
     createdBy,
     modifiedBy,
   } = params;
@@ -183,7 +184,7 @@ export async function insertProductInventory(client, params) {
         input_tax_1_rate, input_tax_2_rate, input_tax_3_rate,
         output_tax_1_amount, output_tax_2_amount, output_tax_3_amount,
         output_tax_1_rate, output_tax_2_rate, output_tax_3_rate,
-        record_status, created_by, modified_by
+        record_status, created_by, modified_by, price_with_vat
       ) VALUES (
         $1, $2, $3, $4,
         $5, $6, $7, $8, $9,
@@ -194,7 +195,7 @@ export async function insertProductInventory(client, params) {
         $25, 0::numeric, 0::numeric,
         $26, 0::numeric, 0::numeric,
         $27, 0::numeric, 0::numeric,
-        'ACTIVE', $28, $29
+        'ACTIVE', $28, $29, $30
       )
       RETURNING *`,
     [
@@ -227,6 +228,7 @@ export async function insertProductInventory(client, params) {
       outputTax1Rate,
       createdBy,
       modifiedBy,
+      priceWithVat ?? 0, // 0 → trigger derives it from unit_price + output VAT
     ]
   );
   return rows[0];
@@ -283,6 +285,7 @@ function mapInvRow(row) {
     lastPurchaseCost: row.last_purchase_cost != null ? Number(row.last_purchase_cost) : 0,
     averageCost: row.average_cost != null ? Number(row.average_cost) : 0,
     unitPrice: row.unit_price != null ? Number(row.unit_price) : 0,
+    priceWithVat: row.price_with_vat != null ? Number(row.price_with_vat) : 0,
     minimumRetailPrice: row.minimum_retail_price != null ? Number(row.minimum_retail_price) : 0,
     maximumRetailPrice: row.maximum_retail_price != null ? Number(row.maximum_retail_price) : 0,
     priceLevel1: row.price_level_1 != null ? Number(row.price_level_1) : 0,
@@ -362,7 +365,7 @@ export async function listProductsByCompanyAndBranch(pool, companyId, branchId, 
     `SELECT ${MASTER_LIST_COLS},
             i.branch_id, i.product_inventory_id, i.qty_on_hand, i.reorder_level, i.reorder_qty,
             i.correction_factor,
-            i.last_purchase_cost, i.average_cost, i.unit_price,
+            i.last_purchase_cost, i.average_cost, i.unit_price, i.price_with_vat,
             i.minimum_retail_price, i.maximum_retail_price,
             i.price_level_1, i.price_level_2, i.price_level_3, i.price_level_4, i.price_level_5,
             i.location_code, i.margin_amount, i.minimum_margin_percentage, i.discount_percentage,
@@ -482,7 +485,7 @@ export async function findProductByIdAndBranch(pool, companyId, productId, branc
     `SELECT ${MASTER_LIST_COLS},
             i.branch_id, i.product_inventory_id, i.qty_on_hand, i.reorder_level, i.reorder_qty,
             i.correction_factor,
-            i.last_purchase_cost, i.average_cost, i.unit_price,
+            i.last_purchase_cost, i.average_cost, i.unit_price, i.price_with_vat,
             i.minimum_retail_price, i.maximum_retail_price,
             i.price_level_1, i.price_level_2, i.price_level_3, i.price_level_4, i.price_level_5,
             i.location_code, i.margin_amount, i.minimum_margin_percentage, i.discount_percentage,
@@ -647,13 +650,15 @@ export async function updateProductInventory(client, companyId, productId, branc
     inputTax1Rate,
     outputTax1Amount,
     outputTax1Rate,
+    priceWithVat,
     modifiedBy,
   } = params;
 
   const { rows } = await client.query(
     `UPDATE core.product_inventory SET
         pack_qty                    = $4,
-        qty_on_hand                 = $5,
+        -- NULL (qtyOnHand not sent) → keep stored stock
+        qty_on_hand                 = COALESCE($5::numeric, qty_on_hand),
         reorder_level               = $6,
         reorder_qty                 = $7,
         last_purchase_cost          = $8,
@@ -674,6 +679,8 @@ export async function updateProductInventory(client, companyId, productId, branc
         output_tax_1_amount         = $23,
         output_tax_1_rate           = $24,
         modified_by                 = $25,
+        -- NULL → keep stored value; trigger re-derives it when unit_price / VAT changed
+        price_with_vat              = COALESCE($26::numeric, price_with_vat),
         modified_at                 = NOW()
      WHERE company_id = $1 AND product_id = $2 AND branch_id = $3
      RETURNING *`,
@@ -703,6 +710,7 @@ export async function updateProductInventory(client, companyId, productId, branc
       outputTax1Amount,
       outputTax1Rate,
       modifiedBy,
+      priceWithVat ?? null,
     ]
   );
   return rows[0] ?? null;

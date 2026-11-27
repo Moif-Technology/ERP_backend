@@ -2,6 +2,7 @@ import { withTransaction } from '../../config/db.js';
 import * as caseRepo from '../repositories/case.repository.js';
 import * as serviceRepo from '../repositories/service.repository.js';
 import { nextDocNo } from '../../shared/services/docSequence.service.js';
+import { moneyRounder } from '../../utils/money.js';
 import {
   trimOrNull, toIntOrNull, toNumberOrNull,
   requireCompanyId, requireBranchId, actorStaffId,
@@ -76,8 +77,9 @@ export async function create(pool, body, authStaff) {
     const dueDate = trimOrNull(body.dueDate ?? body.due_date, 10)
       || new Date(Date.now() + (service.expectedDays || 1) * 86400000).toISOString().slice(0, 10);
 
-    const vatAmount = Number((service.serviceCharge * (service.vatPercent / 100)).toFixed(2));
-    const quotedTotal = Number((service.governmentFee + service.serviceCharge + vatAmount).toFixed(2));
+    const round = await moneyRounder(client, companyId);
+    const vatAmount = round(service.serviceCharge * (service.vatPercent / 100));
+    const quotedTotal = round(service.governmentFee + service.serviceCharge + vatAmount);
 
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text))', [`service.case_master:${companyId}`]);
     const caseId = await caseRepo.nextCaseId(client, companyId);

@@ -5,6 +5,7 @@ import * as purchaseReversalRepo from '../repositories/purchaseReversal.reposito
 import * as supplierRepo from '../repositories/supplier.repository.js';
 import { actorStaffPk } from '../../utils/actorStaff.js';
 import { nextDocNo } from '../../shared/services/docSequence.service.js';
+import { getCompanyDecimals, roundTo } from '../../utils/money.js';
 
 function parseBranchId(raw) {
   const n = Number(raw);
@@ -111,7 +112,8 @@ async function productExistsInCompany(client, companyId, productId) {
   return rows.length > 0;
 }
 
-function normalizeGrnLines(bodyLines) {
+function normalizeGrnLines(bodyLines, dp = 2) {
+  const round = (v) => roundTo(v, dp);
   const raw = Array.isArray(bodyLines) ? bodyLines : [];
   const lines = [];
   let sumAmount = 0;
@@ -132,20 +134,20 @@ function normalizeGrnLines(bodyLines) {
       throw err;
     }
 
-    const unitCost = round2(num(L.unitCost ?? L.baseCost ?? L.lastPurchaseCost, 0));
+    const unitCost = round(num(L.unitCost ?? L.baseCost ?? L.lastPurchaseCost, 0));
     if (unitCost <= 0) {
       const err = new Error(`Line ${i + 1}: unit cost is required`);
       err.status = 400;
       throw err;
     }
 
-    const gross = round2(qty * unitCost);
+    const gross = round(qty * unitCost);
     const discountPercentage = Math.max(0, round2(num(L.discPercent ?? L.discountPercentage, 0)));
-    const discountAmount = round2(
+    const discountAmount = round(
       num(L.discountAmount, gross * (discountPercentage / 100)),
     );
-    const fallbackAmount = Math.max(0, round2(gross - discountAmount));
-    const amount = round2(num(L.lineTotal ?? L.total ?? L.subTotal ?? L.subtotalAmount, fallbackAmount));
+    const fallbackAmount = Math.max(0, round(gross - discountAmount));
+    const amount = round(num(L.lineTotal ?? L.total ?? L.subTotal ?? L.subtotalAmount, fallbackAmount));
 
     sumAmount += amount;
     lines.push({
@@ -154,10 +156,10 @@ function normalizeGrnLines(bodyLines) {
       packQty: Math.max(0, num(L.packQty, 0)),
       qty,
       unitCost,
-      lastPurchaseCost: round2(num(L.lastPurchaseCost, unitCost)),
+      lastPurchaseCost: round(num(L.lastPurchaseCost, unitCost)),
       unit: str(L.uom ?? L.unit ?? L.unitName, 50) || 'PCS',
       focQty: Math.max(0, num(L.foc ?? L.focQty, 0)),
-      focAmount: Math.max(0, round2(num(L.focAmount, 0))),
+      focAmount: Math.max(0, round(num(L.focAmount, 0))),
       discountPercentage,
       discountAmount,
       amount,
@@ -165,14 +167,14 @@ function normalizeGrnLines(bodyLines) {
     });
   }
 
-  return { lines, invoiceAmount: round2(sumAmount) };
+  return { lines, invoiceAmount: round(sumAmount) };
 }
 
 function buildMasterPayload(body, ctx) {
-  const { companyId, branchId, grnId, grnDate, invoiceAmount, authStaff } = ctx;
-  const headerDiscount = round2(num(body.discountAmount ?? body.headerDiscount, 0));
-  const expectedNet = Math.max(0, round2(invoiceAmount - headerDiscount));
-  const clientNet = round2(num(body.netAmount ?? body.invoiceAmount, expectedNet));
+  const { companyId, branchId, grnId, grnDate, invoiceAmount, authStaff, dp = 2 } = ctx;
+  const headerDiscount = roundTo(num(body.discountAmount ?? body.headerDiscount, 0), dp);
+  const expectedNet = Math.max(0, roundTo(invoiceAmount - headerDiscount, dp));
+  const clientNet = roundTo(num(body.netAmount ?? body.invoiceAmount, expectedNet), dp);
   if (clientNet <= 0) {
     const err = new Error('netAmount must be > 0');
     err.status = 400;
@@ -196,7 +198,7 @@ function buildMasterPayload(body, ctx) {
     postStatus: str(body.postStatus, 50) || 'DRAFT',
     discountType: str(body.discountType ?? body.discount, 50) || 'None',
     discountAmount: headerDiscount,
-    roundOffAdjustment: round2(num(body.roundOffAdjustment, 0)),
+    roundOffAdjustment: roundTo(num(body.roundOffAdjustment, 0), dp),
     transactionType: str(body.transactionType, 50) || 'GRN',
     stationId: nullablePosInt(body.stationId ?? branchId),
     remarks: str(body.remarks ?? body.grnTerms, 200),
@@ -265,7 +267,8 @@ export async function createGrn(pool, body, authStaff) {
     throw err;
   }
 
-  const { lines, invoiceAmount } = normalizeGrnLines(body.lines);
+  const dp = await getCompanyDecimals(pool, companyId);
+  const { lines, invoiceAmount } = normalizeGrnLines(body.lines, dp);
   if (!lines.length) {
     const err = new Error('At least one line is required');
     err.status = 400;
@@ -303,6 +306,7 @@ export async function createGrn(pool, body, authStaff) {
       grnDate,
       invoiceAmount,
       authStaff,
+      dp,
     });
     masterRow.supplierId = supplierId;
     // Override grnNo with the sequence-generated value (body override still possible via buildMasterPayload).

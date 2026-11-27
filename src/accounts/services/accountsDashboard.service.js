@@ -2,9 +2,9 @@ import * as dashboardRepo from '../repositories/accountsDashboard.repository.js'
 import * as voucherRepo from '../repositories/voucher.repository.js';
 import * as voucherService from './voucher.service.js';
 import * as financialReportService from './financialReport.service.js';
+import { moneyRounder } from '../../utils/money.js';
 
 const number = (value) => Number(value || 0);
-const round = (value) => Number(number(value).toFixed(2));
 
 function parseDate(value, fallback) {
   const text = String(value || '').trim();
@@ -17,7 +17,7 @@ function total(rows, field) {
   return rows.reduce((sum, row) => sum + number(row[field]), 0);
 }
 
-function mapAgingRow(row) {
+function mapAgingRow(row, round) {
   return {
     accountId: Number(row.accountId),
     accountNo: row.accountNo,
@@ -64,6 +64,7 @@ export async function getAccountsDashboard(pool, authStaff, query = {}) {
   }
 
   const { dateFrom, dateTo, days } = resolveAccountsDashboardPeriod(query);
+  const round = await moneyRounder(pool, companyId);
 
   const scopedQuery = {
     branchId,
@@ -104,8 +105,8 @@ export async function getAccountsDashboard(pool, authStaff, query = {}) {
     dashboardRepo.getFinancialTrend(pool, { companyId, branchId, dateFrom, dateTo }),
   ]);
 
-  const receivables = receivablesResult.rows.map(mapAgingRow);
-  const payables = payablesResult.rows.map(mapAgingRow);
+  const receivables = receivablesResult.rows.map((row) => mapAgingRow(row, round));
+  const payables = payablesResult.rows.map((row) => mapAgingRow(row, round));
   const totalReceivables = total(receivables, 'outstanding');
   const totalPayables = total(payables, 'outstanding');
   const revenue = number(profitLoss.trading?.totalIncome) + number(profitLoss.profitLoss?.totalIncome);

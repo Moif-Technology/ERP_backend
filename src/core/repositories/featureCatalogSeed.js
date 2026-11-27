@@ -112,7 +112,7 @@ export async function ensureFeatureCatalog() {
       ('pos.reprint_bill',         'Reprint bill',            'pos', 'pos',  'feature', 120),
       ('pos.return_bill',          'Return / refund',         'pos', 'pos',  'feature', 121),
       ('pos.delivery',             'Delivery',                'pos', 'pos',  'feature', 122),
-      ('pos.order_list',           'Order list',              'pos', 'pos',  'feature', 123),
+      ('pos.order_list',           'Hold / Recall Bills (Order list)', 'pos', 'pos', 'feature', 123),
       ('pos.no_sale',              'No sale',                 'pos', 'pos',  'feature', 124),
       ('pos.price_change',         'Price change',            'pos', 'pos',  'feature', 125),
       ('pos.online_orders',        'Online orders',           'pos', 'pos',  'feature', 127),
@@ -239,7 +239,13 @@ export async function ensureFeatureCatalog() {
       ('pos.salon.stylists',       'Salon stylists',          'pos', 'pos',  'feature', 231),
       ('pos.salon.appointments',   'Salon appointments',      'pos', 'pos',  'feature', 232),
       ('pos.salon.service_status', 'Salon service status',    'pos', 'pos',  'feature', 233),
-      ('pos.salon.stylist_reassign','Salon stylist reassignment','pos','pos', 'feature', 234)
+      ('pos.salon.stylist_reassign','Salon stylist reassignment','pos','pos', 'feature', 234),
+
+      -- Counter POS — stock source (restriction: OFF = whole company catalog sells)
+      ('pos.transfer_stock_only',  'Sell only transferred stock', 'pos', 'pos', 'feature', 235),
+
+      -- Counter POS — off = BILLING No Print + Bill Print key hidden (every bill goes via BILLING With Print)
+      ('pos.billing_no_print',     'BILLING No Print',        'pos', 'pos',  'feature', 236)
 
     ON CONFLICT (feature_code) DO UPDATE SET
       feature_name         = EXCLUDED.feature_name,
@@ -255,6 +261,8 @@ export async function ensureFeatureCatalog() {
     INSERT INTO core.plan_feature (plan_code, feature_code, is_enabled)
     SELECT p.plan_code, f.feature_code,
       CASE
+        -- Restriction toggle: off on every plan; superadmin turns it on per tenant.
+        WHEN f.feature_code = 'pos.transfer_stock_only' THEN FALSE
         WHEN p.plan_code = 'custom' THEN TRUE
         WHEN p.plan_code = 'pro'    THEN TRUE
         WHEN p.plan_code = 'standard' AND f.pack_code = 'accounts' THEN FALSE
@@ -282,6 +290,8 @@ export async function ensureFeatureCatalog() {
       stm.software_type_id,
       f.feature_code,
       CASE
+        -- Never granted: a granted row would force the restriction on.
+        WHEN f.feature_code = 'pos.transfer_stock_only' THEN FALSE
         WHEN f.feature_code LIKE 'pos.salon.%' THEN (stm.software_code = 'SALON')
         WHEN stm.software_code IN ('RESTAURANT','POS','SALON') AND f.pack_code IN ('core','pos') THEN TRUE
         WHEN stm.software_code = 'GARAGE'  AND f.pack_code IN ('core','garage') THEN TRUE
@@ -289,6 +299,7 @@ export async function ensureFeatureCatalog() {
         WHEN stm.software_code = 'CRM'     AND f.pack_code IN ('core','crm') THEN TRUE
         WHEN stm.software_code = 'ERP'     AND f.pack_code = 'core' THEN TRUE
         WHEN stm.software_code = 'SERVICE' AND f.pack_code IN ('core','service') THEN TRUE
+        WHEN stm.software_code = 'ASSET'   AND f.pack_code IN ('core','asset') THEN TRUE
         ELSE FALSE
       END,
       NOW()

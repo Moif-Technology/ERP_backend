@@ -6,6 +6,7 @@ import {
   resolvePurchasePaymentVoucherTypeIds,
   tryRestorePurchaseOutstandingForVoucher,
 } from '../../backoffice/lib/purchasePaymentOutstanding.js';
+import { getCompanyDecimals, moneyRounder } from '../../utils/money.js';
 
 function resolveCompanyBranch(authStaff, body) {
   const companyId = Number(authStaff.company_id);
@@ -140,8 +141,9 @@ export async function createVoucher(pool, authStaff, body) {
   }
 
   const diff = Math.abs(totalDebit - totalCredit);
-  if (diff > 0.01) {
-    const err = new Error(`Debit (${totalDebit.toFixed(2)}) and Credit (${totalCredit.toFixed(2)}) must balance`);
+  const dp = await getCompanyDecimals(pool, companyId);
+  if (diff > 10 ** -dp) { // one money unit (0.01 at 2 dp) — same tolerance as the entry screens
+    const err = new Error(`Debit (${totalDebit.toFixed(dp)}) and Credit (${totalCredit.toFixed(dp)}) must balance`);
     err.status = 400;
     throw err;
   }
@@ -248,7 +250,7 @@ export async function updateVoucher(pool, authStaff, voucherMasterId, body) {
         totalDebit += Number(l.debitAmount || 0);
         totalCredit += Number(l.creditAmount || 0);
       }
-      if (Math.abs(totalDebit - totalCredit) > 0.01) {
+      if (Math.abs(totalDebit - totalCredit) > 10 ** -(await getCompanyDecimals(client, companyId))) {
         const err = new Error('Debit and Credit must balance');
         err.status = 400;
         throw err;
@@ -498,6 +500,7 @@ export async function getAgingDetail(pool, authStaff, accountIdParam, query) {
   });
 
   const isPayable = summaryType === 'payable';
+  const round = await moneyRounder(pool, companyId);
   let totalOutstanding = 0;
   let totalBillAmount = 0;
   let totalPaid = 0;
@@ -507,7 +510,7 @@ export async function getAgingDetail(pool, authStaff, accountIdParam, query) {
     const credit = Number(r.credit_amount) || 0;
     const outstanding = Number(r.outstanding) || 0;
     const billAmount = isPayable ? credit : debit;
-    const paidAmount = Math.max(0, round2(billAmount - outstanding));
+    const paidAmount = Math.max(0, round(billAmount - outstanding));
     totalOutstanding += outstanding;
     totalBillAmount += billAmount;
     totalPaid += paidAmount;
@@ -527,10 +530,10 @@ export async function getAgingDetail(pool, authStaff, accountIdParam, query) {
       billNo,
       referenceNo: r.reference_no || null,
       billDate: r.voucher_date,
-      billAmount: round2(billAmount),
-      paidAmount: round2(paidAmount),
-      outstanding: round2(outstanding),
-      pdcPending: round2(Number(r.pdc_pending) || 0),
+      billAmount: round(billAmount),
+      paidAmount: round(paidAmount),
+      outstanding: round(outstanding),
+      pdcPending: round(Number(r.pdc_pending) || 0),
       ageDays,
       ageBucket,
       postStatus: r.post_status,
@@ -545,15 +548,11 @@ export async function getAgingDetail(pool, authStaff, accountIdParam, query) {
     bills,
     totals: {
       billCount: bills.length,
-      billAmount: round2(totalBillAmount),
-      paidAmount: round2(totalPaid),
-      outstanding: round2(totalOutstanding),
+      billAmount: round(totalBillAmount),
+      paidAmount: round(totalPaid),
+      outstanding: round(totalOutstanding),
     },
   };
-}
-
-function round2(n) {
-  return Math.round(Number(n) * 100) / 100;
 }
 
 export async function getTrialBalance(pool, authStaff, query) {

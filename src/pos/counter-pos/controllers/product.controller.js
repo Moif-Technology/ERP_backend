@@ -13,7 +13,7 @@ function handleError(res, err, fallback) {
  */
 export async function searchByBarcode(req, res) {
   try {
-    const product = await productService.searchByBarcode(req.authStaff, req.query.barcode);
+    const product = await productService.searchByBarcode(req.authStaff, req.query.barcode, req.access);
     return res.json({ product });
   } catch (err) {
     return handleError(res, err, 'Product lookup failed');
@@ -23,7 +23,7 @@ export async function searchByBarcode(req, res) {
 export async function lookupProducts(req, res) {
   try {
     const { q = '', maxPrice, groupId } = req.query;
-    const products = await productService.lookupProducts(req.authStaff, { q, maxPrice, groupId });
+    const products = await productService.lookupProducts(req.authStaff, { q, maxPrice, groupId }, req.access);
     return res.json({ products });
   } catch (err) {
     return handleError(res, err, 'Product lookup failed');
@@ -34,7 +34,7 @@ export async function lookupProducts(req, res) {
 export async function productSnapshot(req, res) {
   try {
     const [products, groups] = await Promise.all([
-      productService.productSnapshot(req.authStaff),
+      productService.productSnapshot(req.authStaff, req.access),
       groupService.listGroups(req.authStaff),
     ]);
     return res.json({ products, groups, generatedAt: new Date().toISOString() });

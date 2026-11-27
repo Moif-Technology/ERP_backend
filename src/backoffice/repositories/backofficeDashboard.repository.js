@@ -1,3 +1,7 @@
+// Return bill: typed RETURN (amount stored positive) or a negative amount. Pass 'sm.' when aliased.
+const isReturn = (a = '') =>
+  `(UPPER(TRIM(COALESCE(${a}transaction_type, ''))) IN ('RETURN', 'SALES RETURN', 'SALES_RETURN') OR ${a}amount < 0)`;
+
 async function one(pool, sql, params) {
   const { rows } = await pool.query(sql, params);
   return rows[0] ?? {};
@@ -58,7 +62,11 @@ export async function getSummary(pool, { companyId, branchId, dateFrom, dateTo }
         COUNT(*)::int AS bill_count,
         COALESCE(SUM(amount), 0)::numeric AS net_sales,
         COALESCE(SUM(CASE WHEN payment_mode = 'CASH' THEN amount ELSE 0 END), 0)::numeric AS cash_sales,
-        COALESCE(SUM(CASE WHEN payment_mode = 'CARD' THEN amount ELSE 0 END), 0)::numeric AS card_sales
+        COALESCE(SUM(CASE WHEN payment_mode = 'CARD' THEN amount ELSE 0 END), 0)::numeric AS card_sales,
+        COUNT(*) FILTER (WHERE NOT ${isReturn()})::int AS sales_bills,
+        COALESCE(SUM(ABS(amount)) FILTER (WHERE NOT ${isReturn()}), 0)::numeric AS gross_sales,
+        COUNT(*) FILTER (WHERE ${isReturn()})::int AS return_bills,
+        COALESCE(SUM(ABS(amount)) FILTER (WHERE ${isReturn()}), 0)::numeric AS return_sales
       FROM ops.sales_master
       WHERE company_id = $1
         ${branchSql}
@@ -209,9 +217,9 @@ export async function getDailySalesTrend(pool, { companyId, branchId, dateFrom, 
     SELECT
       to_char(ds.day, 'Dy') AS label,
       ds.day,
-      COALESCE(COUNT(sm.sales_id) FILTER (WHERE sm.amount >= 0), 0)::int AS bills,
-      COALESCE(SUM(sm.amount) FILTER (WHERE sm.amount >= 0), 0)::numeric AS sales,
-      COALESCE(ABS(SUM(sm.amount) FILTER (WHERE sm.amount < 0)), 0)::numeric AS returns
+      COALESCE(COUNT(sm.sales_id) FILTER (WHERE NOT ${isReturn('sm.')}), 0)::int AS bills,
+      COALESCE(SUM(ABS(sm.amount)) FILTER (WHERE NOT ${isReturn('sm.')}), 0)::numeric AS sales,
+      COALESCE(SUM(ABS(sm.amount)) FILTER (WHERE ${isReturn('sm.')}), 0)::numeric AS returns
     FROM day_series ds
     LEFT JOIN ops.sales_master sm
       ON sm.company_id = $1
@@ -292,10 +300,11 @@ export async function getLiveStoreStatus(pool, { companyId, day }) {
         sm.station_id,
         COALESCE(bm.branch_name, 'Branch ' || sm.branch_id::text) AS branch_name,
         COALESCE(stn.station_name, CASE WHEN sm.station_id IS NULL THEN 'Back Office' ELSE 'Station ' || sm.station_id::text END) AS station_name,
-        COUNT(*) FILTER (WHERE UPPER(TRIM(COALESCE(sm.transaction_type, ''))) NOT IN ('RETURN', 'SALES RETURN', 'SALES_RETURN'))::int AS bills,
-        COALESCE(SUM(CASE
-          WHEN UPPER(TRIM(COALESCE(sm.transaction_type, ''))) IN ('RETURN', 'SALES RETURN', 'SALES_RETURN') THEN -ABS(sm.amount)
-          ELSE ABS(sm.amount) END), 0)::numeric AS net_sales,
+        COUNT(*) FILTER (WHERE NOT ${isReturn('sm.')})::int AS bills,
+        COALESCE(SUM(ABS(sm.amount)) FILTER (WHERE NOT ${isReturn('sm.')}), 0)::numeric AS sales_amount,
+        COUNT(*) FILTER (WHERE ${isReturn('sm.')})::int AS return_bills,
+        COALESCE(SUM(ABS(sm.amount)) FILTER (WHERE ${isReturn('sm.')}), 0)::numeric AS return_amount,
+        COALESCE(SUM(CASE WHEN ${isReturn('sm.')} THEN -ABS(sm.amount) ELSE ABS(sm.amount) END), 0)::numeric AS net_sales,
         MAX(sm.bill_date) AS last_bill_at
       FROM ops.sales_master sm
       LEFT JOIN core.branch_master bm

@@ -2,10 +2,7 @@
  * Resolve branch integration ledgers for purchase / sales voucher posting.
  */
 import * as accountsParameterRepo from '../repositories/accountsParameter.repository.js';
-
-function round2(n) {
-  return Math.round(Number(n) * 100) / 100;
-}
+import { roundTo } from '../../utils/money.js';
 
 export async function getIntegrationAccountId(client, companyId, branchId, paramName) {
   return accountsParameterRepo.getParameterAccountId(client, companyId, branchId, paramName);
@@ -114,12 +111,12 @@ export async function resolveRoundingLedger(client, companyId, branchId, kind) {
   return getIntegrationAccountId(client, companyId, branchId, map[kind] || map.purchase);
 }
 
-/** Split line subtotals into taxable vs exempt (supports negative return amounts). */
-export function splitTaxableSubtotals(lines) {
+/** Split line subtotals into taxable vs exempt (supports negative return amounts). `dp` = company decimals. */
+export function splitTaxableSubtotals(lines, dp = 2) {
   let taxable = 0;
   let exempt = 0;
   for (const L of lines) {
-    const sub = round2(L.subtotalAmount ?? L.subtotal_amount ?? 0);
+    const sub = roundTo(L.subtotalAmount ?? L.subtotal_amount ?? 0, dp);
     if (Math.abs(sub) <= 0.0001) continue;
     const rate = Number(
       L.inputTax1Rate ?? L.input_tax_1_rate ?? L.tax1Rate ?? L.vatPct ?? L.taxPercent ?? 0,
@@ -131,5 +128,5 @@ export function splitTaxableSubtotals(lines) {
     if (isTaxable) taxable += sub;
     else exempt += sub;
   }
-  return { taxable: round2(taxable), exempt: round2(exempt) };
+  return { taxable: roundTo(taxable, dp), exempt: roundTo(exempt, dp) };
 }

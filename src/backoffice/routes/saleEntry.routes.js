@@ -9,6 +9,7 @@ saleEntryRouter.use(authMiddleware);
 saleEntryRouter.use(requireFeature('backoffice.sales'));
 saleEntryRouter.post('/accounts/preview-draft', saleEntryController.previewSaleAccountsDraft);
 saleEntryRouter.get('/line-product-details', saleEntryController.getSaleLineProductDetails);
+saleEntryRouter.get('/product-history', saleEntryController.listProductSales);
 saleEntryRouter.get('/', saleEntryController.listSales);
 saleEntryRouter.get('/:salesId', saleEntryController.getSaleById);
 saleEntryRouter.post('/', saleEntryController.createSale);

@@ -95,3 +95,13 @@ export async function getCounterCloseAdmin(req, res) {
     return handleError(res, err, 'Failed to get counter close');
   }
 }
+
+/** PUT /api/counter-pos/settings/receipt */
+export async function saveReceiptSettings(req, res) {
+  try {
+    const result = await counterService.saveReceiptSettings(req.authStaff, req.body);
+    return res.json(result);
+  } catch (err) {
+    return handleError(res, err, 'Failed to save receipt settings');
+  }
+}

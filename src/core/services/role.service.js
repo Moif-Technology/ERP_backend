@@ -232,9 +232,10 @@ async function validateAdminCanManageRole(db, authStaff, roleId) {
   if (adminSoftwareType === 'ERP') return true;
 
   // Get the role being managed
+  // role_id repeats per company (defaults 1-8 everywhere) — scope to this tenant.
   const roleRes = await db.query(
-    'SELECT software_type FROM core.role_master WHERE role_id = $1',
-    [roleId]
+    'SELECT software_type FROM core.role_master WHERE role_id = $1 AND company_id = $2',
+    [roleId, parseCompanyId(authStaff)]
   );
 
   if (roleRes.rows.length === 0) return false;
@@ -294,7 +295,9 @@ export async function getRolePermissions(db, authStaff, roleIdRaw) {
 export async function updateRolePermissions(_db, authStaff, roleIdRaw, body) {
   const companyId = parseCompanyId(authStaff);
   const roleId = parseRoleId(roleIdRaw);
-  assertNotProtectedRole(roleId, 'modify permissions of');
+  // Default roles stay un-renamable/un-deletable, but tenants may tune their
+  // permissions. Only Admin is fully locked (keeps full access).
+  if (roleId === roleRepo.DEFAULT_ROLE_IDS.admin) assertNotProtectedRole(roleId, 'modify permissions of');
   const permissionCodes = normalizePermissionCodes(body);
 
   // Validate admin can only manage roles matching their software type

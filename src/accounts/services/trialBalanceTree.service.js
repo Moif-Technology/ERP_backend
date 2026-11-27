@@ -1,6 +1,7 @@
 import * as trialBalanceRepo from '../repositories/trialBalance.repository.js';
 import { getProfitAndLoss } from './financialReport.service.js';
 import { resolveReportBranchId } from '../utils/reportBranch.js';
+import { moneyRounder } from '../../utils/money.js';
 
 const HISTORIC_FROM = '1900-01-01';
 const INCOME_EXPENSE_GROUP_TYPES = new Set(['Income', 'Expenses']);
@@ -98,6 +99,7 @@ export async function getTrialBalanceTree(pool, authStaff, query) {
   const branchId = resolveReportBranchId(query, authStaff);
   const dateFrom = query.dateFrom || todayIso();
   const dateTo = query.dateTo || dateFrom;
+  const round = await moneyRounder(pool, companyId);
 
   const accounts = (await trialBalanceRepo.listChartAccounts(pool, companyId)).map(mapAccount);
   const childrenByParent = new Map();
@@ -296,7 +298,7 @@ export async function getTrialBalanceTree(pool, authStaff, query) {
     }
   }
 
-  const diff = Number((finalDr - finalCr).toFixed(2));
+  const diff = round(finalDr - finalCr);
   if (Math.abs(diff) > 0.005) {
     const diffDr = diff > 0 ? 0 : -diff;
     const diffCr = diff > 0 ? diff : 0;
@@ -358,6 +360,6 @@ export async function getTrialBalanceTree(pool, authStaff, query) {
     nodes,
     totalDebit,
     totalCredit,
-    difference: Number((totalDebit - totalCredit).toFixed(2)),
+    difference: round(totalDebit - totalCredit),
   };
 }

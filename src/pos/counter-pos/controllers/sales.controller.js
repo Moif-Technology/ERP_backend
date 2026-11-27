@@ -1,7 +1,12 @@
 import * as salesService from '../services/sales.service.js';
 
 function handleError(res, err, fallback) {
-  if (err.status) return res.status(err.status).json({ message: err.message });
+  if (err.status) {
+    return res.status(err.status).json({
+      message: err.message,
+      ...(err.shortages ? { code: err.code, shortages: err.shortages } : {}),
+    });
+  }
   console.error(err);
   const detail = err.message && !err.message.includes('password') ? err.message : null;
   return res.status(500).json({ message: detail || fallback });
@@ -153,10 +158,20 @@ export async function billForReturn(req, res) {
 /** GET /api/counter-pos/sales/viewer/:salesId */
 export async function salesViewerBill(req, res) {
   try {
-    const data = await salesService.getSalesViewerBill(req.authStaff, req.params.salesId);
+    // Any counter of the company — a till can reprint / view another counter's bill.
+    const data = await salesService.getSalesViewerBill(req.authStaff, req.params.salesId, { anyCounter: true });
     return res.json(data);
   } catch (err) {
     return handleError(res, err, 'Failed to load bill detail');
+  }
+}
+
+/** GET /api/counter-pos/stations — counters of the company (reprint picker) */
+export async function listStations(req, res) {
+  try {
+    return res.json({ stations: await salesService.listCounterStations(req.authStaff) });
+  } catch (err) {
+    return handleError(res, err, 'Failed to load counters');
   }
 }
 
@@ -167,6 +182,34 @@ export async function saveBill(req, res) {
     return res.status(201).json(result);
   } catch (err) {
     return handleError(res, err, 'Failed to save bill');
+  }
+}
+
+/** POST /api/counter-pos/stock-requests */
+export async function requestStationStock(req, res) {
+  try {
+    const result = await salesService.requestStationStock(req.authStaff, req.body);
+    return res.status(201).json(result);
+  } catch (err) {
+    return handleError(res, err, 'Failed to send request');
+  }
+}
+
+/** POST /api/counter-pos/supervisor/approve — discount / price change approval on the till */
+export async function approveAction(req, res) {
+  try {
+    const result = await salesService.approveAction(req.authStaff, req.body);
+    if (!result.self) {
+      req.systemLogContext = {
+        companyId: req.authStaff.company_id,
+        branchId: req.authStaff.branch_id,
+        actor: req.authStaff.staff_name,
+        message: `Supervisor ${result.approverName ?? ''} approved ${result.action} on the till`,
+      };
+    }
+    return res.json(result);
+  } catch (err) {
+    return handleError(res, err, 'Approval failed');
   }
 }
 

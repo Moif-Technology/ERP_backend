@@ -8,6 +8,9 @@ import * as voucherRepo from '../../../accounts/repositories/voucher.repository.
 import * as accountsParamRepo from '../../../accounts/repositories/accountsParameter.repository.js';
 import { ensureCustomerLedgerForId } from '../../../backoffice/services/partyLedger.service.js';
 import * as stockRepo from '../../../shared/repositories/stock.repository.js';
+import * as productRepo from '../repositories/product.repository.js';
+import * as allocRepo from '../../../shared/repositories/stationAllocation.repository.js';
+import { getCompanyDecimals, moneyRounder } from '../../../utils/money.js';
 import {
   PM,
   normalizeBillPaymentMode,
@@ -100,7 +103,7 @@ function isSchemaMismatch(err) {
  * stand-in product and must not touch it. NON INVENTORY products are skipped.
  * Negative stock is allowed (migration 119), so a sale never fails for shortage.
  */
-async function moveCartStock(client, { companyId, branchId, salesId, items, transactionType, createdBy }) {
+async function moveCartStock(client, { companyId, branchId, stationId, salesId, items, transactionType, createdBy }) {
   const direction = transactionType === 'SALES_RETURN' ? 1 : -1;
   const lines = (items ?? [])
     .map((it) => ({ productId: Number(it.productId ?? it.product_id), qty: Math.abs(num(it.qty)), unitPrice: num(it.unitPrice) }))
@@ -108,7 +111,8 @@ async function moveCartStock(client, { companyId, branchId, salesId, items, tran
   if (!lines.length) return;
 
   const { rows } = await client.query(
-    `SELECT m.product_id, COALESCE(m.stock_type, '') AS stock_type, COALESCE(i.average_cost, 0) AS average_cost
+    `SELECT m.product_id, COALESCE(m.stock_type, '') AS stock_type, COALESCE(i.average_cost, 0) AS average_cost,
+            i.product_id IS NOT NULL AS has_row
        FROM core.product_master m
        LEFT JOIN core.product_inventory i
          ON i.company_id = m.company_id AND i.branch_id = $2 AND i.product_id = m.product_id
@@ -120,6 +124,20 @@ async function moveCartStock(client, { companyId, branchId, salesId, items, tran
   for (const L of lines) {
     const kind = kinds.get(L.productId);
     if (kind && up(kind.stock_type).replace(/-/g, ' ') === 'NON INVENTORY') continue;
+    // Whole-catalog selling: first sale of a product this branch never stocked.
+    // Best effort — without the row the movement is still logged, qty just isn't.
+    if (kind && !kind.has_row) {
+      try {
+        await client.query('SAVEPOINT counter_inv_row');
+        const cost = await productRepo.ensureBranchInventoryRow(client, companyId, branchId, L.productId, createdBy);
+        await client.query('RELEASE SAVEPOINT counter_inv_row');
+        if (cost != null) kind.average_cost = cost;
+        kind.has_row = true;
+      } catch (err) {
+        await client.query('ROLLBACK TO SAVEPOINT counter_inv_row').catch(() => {});
+        console.warn('[counter-pos] branch inventory row not created', L.productId, err.message);
+      }
+    }
     try {
       await client.query('SAVEPOINT counter_stock');
       await stockRepo.applyStockMovement(client, {
@@ -135,7 +153,118 @@ async function moveCartStock(client, { companyId, branchId, salesId, items, tran
       if (!isSchemaMismatch(err)) throw err;
       console.warn('[counter-pos] stock log schema mismatch — skipped', L.productId);
     }
+    await adjustStationRemaining(client, { companyId, stationId, productId: L.productId, delta: direction * L.qty });
   }
+}
+
+/** Move a station's selling limit (migration 139). Skipped when the table is not installed. */
+async function adjustStationRemaining(client, { companyId, stationId, productId, delta }) {
+  if (!(stationId > 0)) return;
+  try {
+    await client.query('SAVEPOINT station_alloc');
+    await allocRepo.adjustRemaining(client, { companyId, stationId, productId, delta });
+    await client.query('RELEASE SAVEPOINT station_alloc');
+  } catch (err) {
+    await client.query('ROLLBACK TO SAVEPOINT station_alloc').catch(() => {});
+    if (!isSchemaMismatch(err)) throw err;
+  }
+}
+
+/** Station that made a bill, for giving its selling limit back on cancel / void. */
+async function billStationId(client, companyId, salesId) {
+  const { rows } = await client.query(
+    `SELECT station_id FROM ops.sales_master WHERE company_id = $1 AND sales_id = $2 LIMIT 1`,
+    [companyId, salesId],
+  );
+  return rows.length ? Number(rows[0].station_id) : null;
+}
+
+/**
+ * Station selling limit for sale lines. Over the limit: 409 STATION_LIMIT with the
+ * shortages, unless a supervisor approves (logged-in supervisor, or code + PIN in
+ * body.limitOverride). Offline bills already happened, so they are not blocked, but
+ * offlineBillNo is client-sent and cannot be trusted: an over-limit one is logged as
+ * OFFLINE against the bill and opens a PENDING stock request, so a supervisor must
+ * top the counter up or dismiss it (backoffice station-requests bell).
+ */
+async function checkStationLimit(client, authStaff, { companyId, branchId, stationId, salesId, items, override, offline }) {
+  if (!(stationId > 0)) return;
+  const want = new Map();
+  for (const it of items ?? []) {
+    const pid = Number(it.productId ?? it.product_id);
+    const qty = num(it.qty);
+    if (pid > 0 && qty > 0) want.set(pid, (want.get(pid) ?? 0) + qty);
+  }
+  let remaining;
+  try {
+    await client.query('SAVEPOINT station_alloc_read');
+    remaining = await allocRepo.getRemainingMap(client, companyId, stationId, [...want.keys()]);
+    await client.query('RELEASE SAVEPOINT station_alloc_read');
+  } catch (err) {
+    await client.query('ROLLBACK TO SAVEPOINT station_alloc_read').catch(() => {});
+    if (isSchemaMismatch(err)) return;
+    throw err;
+  }
+  const shortages = [];
+  for (const [productId, qty] of want) {
+    if (remaining.has(productId) && qty > remaining.get(productId) + 1e-9) {
+      shortages.push({ productId, requested: qty, remaining: Math.max(0, remaining.get(productId)) });
+    }
+  }
+  if (!shortages.length) return;
+
+  if (offline) {
+    for (const s of shortages) {
+      await allocRepo.insertLog(client, {
+        companyId, stationId, productId: s.productId, action: 'OFFLINE',
+        oldQty: s.remaining, newQty: s.remaining - s.requested, salesId, by: String(authStaff.staff_id),
+      });
+      await allocRepo.insertRequest(client, {
+        companyId, branchId, stationId, productId: s.productId,
+        qty: s.requested - s.remaining, by: String(authStaff.staff_id),
+      });
+    }
+    return;
+  }
+
+  if (!override) {
+    const { rows } = await client.query(
+      `SELECT product_id, product_name FROM core.product_master
+        WHERE company_id = $1 AND product_id = ANY($2::bigint[])`,
+      [companyId, shortages.map((s) => s.productId)],
+    );
+    const names = new Map(rows.map((r) => [Number(r.product_id), r.product_name]));
+    for (const s of shortages) s.productName = names.get(s.productId) ?? `#${s.productId}`;
+    const e = new Error(`Counter limit reached: ${shortages.map((s) => `${s.productName} (left ${s.remaining})`).join(', ')}`);
+    e.status = 409;
+    e.code = 'STATION_LIMIT';
+    e.shortages = shortages;
+    throw e;
+  }
+  // ponytail: same supervisor permission as bill cancel; add a dedicated one if roles need to differ
+  const approver = await resolveVoidApprover(authStaff, override);
+  for (const s of shortages) {
+    await allocRepo.insertLog(client, {
+      companyId, stationId, productId: s.productId, action: 'OVERRIDE',
+      oldQty: s.remaining, newQty: s.remaining - s.requested, by: String(approver.staffId),
+    });
+  }
+}
+
+/** POST /stock-requests { productId, qty } — cashier asks backoffice for more of a product. */
+export async function requestStationStock(authStaff, body) {
+  const productId = Number(body?.productId);
+  const qty = Math.max(0, num(body?.qty));
+  if (!(productId > 0)) {
+    const e = new Error('productId is required'); e.status = 400; throw e;
+  }
+  const id = await allocRepo.insertRequest(pool, {
+    companyId: Number(authStaff.company_id),
+    branchId: Number(authStaff.branch_id),
+    stationId: Number(authStaff.station_id ?? authStaff.branch_id),
+    productId, qty, by: String(authStaff.staff_id),
+  });
+  return { id, message: 'Request sent to back office' };
 }
 
 /**
@@ -165,6 +294,7 @@ async function releasePendingStock(client, { companyId, salesId, createdBy }) {
     if (isSchemaMismatch(err)) return;
     throw err;
   }
+  const stationId = rows.length ? await billStationId(client, companyId, salesId) : null;
   for (const r of rows) {
     await stockRepo.applyStockMovement(client, {
       companyId, branchId: Number(r.branch_id), productId: Number(r.product_id),
@@ -173,6 +303,7 @@ async function releasePendingStock(client, { companyId, salesId, createdBy }) {
       unitCost: num(r.unit_cost), unitPrice: 0,
       createdBy,
     });
+    await adjustStationRemaining(client, { companyId, stationId, productId: Number(r.product_id), delta: -Number(r.net_qty) });
   }
 }
 
@@ -475,9 +606,10 @@ export async function saveDeliveryBill(authStaff, body) {
     await repo.insertSalesChildren(
       client, companyId, salesId, branchId, lines, childIdBase, staffId, stationId,
     );
+    await checkStationLimit(client, authStaff, { companyId, stationId, items: lines, override: body.limitOverride });
     // Goods leave with the driver: stock out now; cancel / re-save puts it back.
     await moveCartStock(client, {
-      companyId, branchId, salesId, items: lines, transactionType: 'SALES', createdBy: String(staffId),
+      companyId, branchId, stationId, salesId, items: lines, transactionType: 'SALES', createdBy: String(staffId),
     });
 
     await client.query('COMMIT');
@@ -555,7 +687,7 @@ async function settleOneDelivery(client, authStaff, salesId, body, counterNo) {
   const balance = Number(body.balanceAmount ?? paid - net);
 
   if (paymentMode === 'CASH' && paid < net - 0.02) {
-    const e = new Error(`Delivery D-${body.holdNo ?? sid}: paid must be at least ${net.toFixed(2)}`);
+    const e = new Error(`Delivery D-${body.holdNo ?? sid}: paid must be at least ${net.toFixed(await getCompanyDecimals(client, companyId))}`);
     e.status = 400;
     throw e;
   }
@@ -574,7 +706,7 @@ async function settleOneDelivery(client, authStaff, salesId, body, counterNo) {
   if (isMultiPaymentBillMode(paymentMode)) {
     const billTotal = splits.reduce((a, s) => a + num(s.amount, 0), 0);
     if (Math.abs(billTotal - net) > 0.02) {
-      const e = new Error(`Delivery D-${body.holdNo ?? sid}: split total must match ${net.toFixed(2)}`);
+      const e = new Error(`Delivery D-${body.holdNo ?? sid}: split total must match ${net.toFixed(await getCompanyDecimals(client, companyId))}`);
       e.status = 400;
       throw e;
     }
@@ -784,11 +916,10 @@ function billPaySplit(r) {
   };
 }
 
-/** Sales viewer — single bill with line items */
-export async function getSalesViewerBill(authStaff, salesId) {
+/** Sales viewer — single bill with line items. anyCounter: look across every counter of the company (reprint). */
+export async function getSalesViewerBill(authStaff, salesId, { anyCounter = false } = {}) {
   const companyId = Number(authStaff.company_id);
-  const branchId  = Number(authStaff.branch_id);
-  const stationId = Number(authStaff.station_id ?? authStaff.branch_id);
+  const stationId = anyCounter ? null : Number(authStaff.station_id ?? authStaff.branch_id);
   const detail = await repo.getPostedBillDetail(pool, companyId, stationId, Number(salesId));
   if (!detail) {
     const e = new Error('Bill not found');
@@ -805,6 +936,8 @@ export async function getSalesViewerBill(authStaff, salesId) {
     customerOsBalance = await customerRepo.getCustomerOsBalance(pool, companyId, customerId);
   }
 
+  // Bill's own branch — a reprint from another counter keeps that counter's TRN.
+  const branchId = Number(m.branch_id ?? authStaff.branch_id);
   const taxRegistrationNo = await appParameterRepo.resolveTaxRegistrationNo(pool, companyId, branchId);
 
   return {
@@ -815,6 +948,8 @@ export async function getSalesViewerBill(authStaff, salesId) {
     billTime:       m.bill_time ?? m.bill_date,
     paymentMode,
     counterNo:      Number(m.counter_no),
+    stationId:      m.station_id != null ? Number(m.station_id) : null,
+    stationName:    m.station_name ?? null,
     company: {
       companyName:    m.company_name ?? null,
       companyAddress: m.company_address ?? null,
@@ -895,7 +1030,68 @@ export async function getBillForReturn(authStaff, billNoRaw) {
   if (bill.isVoid) {
     const e = new Error(`Bill ${bill.billNoDisplay} was cancelled`); e.status = 400; throw e;
   }
-  return bill;
+  const left = qtyMap(await repo.getReturnedQtyForSale(pool, Number(authStaff.company_id), bill.salesId));
+  // Spread what was already returned over the bill's lines (same product twice = first line first).
+  const items = bill.items.map((it) => {
+    const key = lineKey(it.productId, it.groupId);
+    const sold = Math.abs(it.qty);
+    const returnedQty = Math.min(sold, left.get(key) ?? 0);
+    left.set(key, (left.get(key) ?? 0) - returnedQty);
+    return { ...it, returnedQty: q3(returnedQty), returnableQty: q3(sold - returnedQty) };
+  });
+  if (!items.some(it => it.returnableQty > 0)) {
+    const e = new Error(`Bill ${bill.billNoDisplay} is already fully returned`); e.status = 409; throw e;
+  }
+  return { ...bill, items };
+}
+
+/* ── Returns against a bill: no double refund, never more than sold ───── */
+
+const lineKey = (productId, groupId) => (Number(productId) > 0 ? `p${Number(productId)}` : `g${Number(groupId) || 0}`);
+const qtyMap = (rows) => new Map(rows.map(r => [lineKey(r.product_id, r.group_id), Number(r.qty) || 0]));
+const q3 = (n) => Math.round(n * 1000) / 1000;
+
+/**
+ * Return lines loaded from a bill carry returnOfSalesId. If any line has it, every return line
+ * in the cart counts against that bill: each product is capped at sold − already returned.
+ * Returns the bill's sales_id to link, or null for a plain return (no bill loaded).
+ */
+export async function checkReturnAgainstBill(client, { companyId, lines, offline }) {
+  const ids = [...new Set(lines.map(it => Number(it.returnOfSalesId)).filter(n => n > 0))];
+  if (!ids.length) return null;
+  const fail = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
+  if (ids.length > 1) fail(400, 'One return can only take items from one bill. Save each bill\'s return separately.');
+  const saleId = ids[0];
+  const { rows } = await client.query(
+    `SELECT prefix, transaction_type, post_status FROM ops.sales_master WHERE company_id = $1 AND sales_id = $2`,
+    [companyId, saleId],
+  );
+  const bill = rows[0];
+  if (!bill) fail(404, 'Returned bill not found');
+  const label = formatBillNoDisplay(bill.prefix, saleId);
+  if (up(bill.transaction_type) === 'RETURN') fail(400, `Bill ${label} is a return bill`);
+  if (up(bill.post_status) === 'CANCELLED') fail(400, `Bill ${label} was cancelled`);
+  // shortcut: a return made offline already paid the refund out — keep the link, never reject the sync.
+  if (offline?.offlineBillNo) return saleId;
+
+  const sold = qtyMap(await repo.getSaleLineQty(client, companyId, saleId));
+  const returned = qtyMap(await repo.getReturnedQtyForSale(client, companyId, saleId));
+  const wanted = new Map();
+  const names = new Map();
+  for (const it of lines) {
+    const k = lineKey(it.productId, it.groupId);
+    wanted.set(k, (wanted.get(k) ?? 0) + Math.abs(num(it.qty, 0)));
+    names.set(k, it.description || it.productCode || 'Item');
+  }
+  for (const [k, qty] of wanted) {
+    const left = q3((sold.get(k) ?? 0) - (returned.get(k) ?? 0));
+    if (qty > left + 0.0005) {
+      fail(409, !sold.has(k) ? `${names.get(k)} is not on bill ${label}`
+        : left > 0 ? `${names.get(k)}: only ${left} left to return on bill ${label}`
+          : `${names.get(k)} is already fully returned on bill ${label}`);
+    }
+  }
+  return saleId;
 }
 
 /** Staff-wise sales report for the current pending counter session */
@@ -1056,6 +1252,17 @@ export async function saveBill(authStaff, body) {
 
     const now = offline?.billDate ?? new Date();
 
+    // Inside the company lock, so two tills can't refund the same bill at once.
+    const returnOfSalesId = await checkReturnAgainstBill(client, {
+      companyId, offline, lines: isMixed ? returnLines : (isReturn ? cartItems : []),
+    });
+
+    // Delivery already took its stock (and station limit) out; give it back before this
+    // bill takes it again, so the limit check sees the delivery's qty as free.
+    if (recalledDeliverySalesId) {
+      await releasePendingStock(client, { companyId, salesId: Number(recalledDeliverySalesId), createdBy: String(staffId) });
+    }
+
     const saveOne = async ({ transactionType, prefix, items, header }) => {
       const salesId = await repo.getNextSalesId(client, companyId);
       const childIdBase = await repo.getNextSalesChildIdBase(client, companyId, items.length);
@@ -1088,8 +1295,14 @@ export async function saveBill(authStaff, body) {
         client, companyId, salesId, branchId,
         items, childIdBase, staffId, stationId,
       );
+      if (transactionType !== 'RETURN') {
+        await checkStationLimit(client, authStaff, {
+          companyId, branchId, stationId, salesId, items, override: body.limitOverride,
+          offline: Boolean(offline?.offlineBillNo),
+        });
+      }
       await moveCartStock(client, {
-        companyId, branchId, salesId, items,
+        companyId, branchId, stationId, salesId, items,
         transactionType: transactionType === 'RETURN' ? 'SALES_RETURN' : 'SALES',
         createdBy: String(staffId),
       });
@@ -1164,6 +1377,10 @@ export async function saveBill(authStaff, body) {
       saleSalesId = salesId;
     }
 
+    if (returnOfSalesId) {
+      await repo.setReturnOfSalesId(client, companyId, isMixed ? returnSalesId : saleSalesId, returnOfSalesId);
+    }
+
     if (trackOffline) {
       await client.query(
         `UPDATE ops.sales_master SET client_uuid = $3, offline_bill_no = $4
@@ -1177,8 +1394,6 @@ export async function saveBill(authStaff, body) {
       await repo.deleteHoldBill(client, companyId, Number(recalledHoldSalesId));
     }
     if (recalledDeliverySalesId) {
-      // Delivery already took its stock out; this bill takes it again, so give the delivery's back.
-      await releasePendingStock(client, { companyId, salesId: Number(recalledDeliverySalesId), createdBy: String(staffId) });
       await repo.deleteHoldBill(client, companyId, Number(recalledDeliverySalesId));
     }
 
@@ -1234,12 +1449,10 @@ export async function saveBill(authStaff, body) {
 
 /* ── Bill cancellation (void) ─────────────────────────────────────────── */
 
-const VOID_PERMISSION = 'pos.billing.delete';
+/** POS permissions are on/off per feature in ERP → Handle Permissions: any of its actions = on. */
+const VOID_FEATURE = 'pos.void_bill';
 const ADMIN_ROLE_ID = 1;
-
-function money(v) {
-  return Math.round(num(v) * 100) / 100;
-}
+const featureCodes = (feature) => ['view', 'create', 'edit', 'delete'].map((a) => `${feature}.${a}`);
 
 function voidError(message, status = 400) {
   const e = new Error(message); e.status = status; return e;
@@ -1251,19 +1464,35 @@ function requireVoidReason(body) {
   return reason.slice(0, 200);
 }
 
+/** Cap bcrypt work for a PIN-only approval (same idea as the PIN-login scan cap). */
+const APPROVER_SCAN_CAP = 50;
+
 /**
- * Who approves the void. The logged-in staff when their role has pos.billing.delete
- * (supervisor / admin); otherwise a supervisor types staff code + PIN on the till.
+ * Who approves a guarded till action. The logged-in staff when their role has `feature` switched
+ * on (or is Admin); otherwise an approver's PIN: "Admin or supervisor PIN" — matched against
+ * Admin-role staff and staff whose role has `feature` on (no staff code needed). Older tills
+ * still send staff code + PIN; that path checks just that staff. `what` finishes "… allowed to …".
+ * Routes using this sit behind authLimiter / apiLimiter.
  */
-async function resolveVoidApprover(authStaff, body) {
+async function resolveApprover(authStaff, body, feature, what) {
   const companyId = Number(authStaff.company_id);
-  if (authStaff.permissionSet?.has(VOID_PERMISSION) || Number(authStaff.role_id) === ADMIN_ROLE_ID) {
-    return { staffId: Number(authStaff.staff_id), name: authStaff.staff_name ?? null };
+  const codes = featureCodes(feature);
+  if (codes.some((c) => authStaff.permissionSet?.has(c)) || Number(authStaff.role_id) === ADMIN_ROLE_ID) {
+    return { staffId: Number(authStaff.staff_id), name: authStaff.staff_name ?? null, self: true };
   }
   const code = String(body?.supervisorCode ?? '').trim();
   const pin = String(body?.supervisorPin ?? '').trim();
-  if (!code || !pin) {
-    throw voidError('Supervisor approval required: enter supervisor code and PIN', 403);
+  if (!/^\d{4,6}$/.test(pin)) {
+    throw voidError('Approval required: enter the admin or supervisor PIN', 403);
+  }
+  if (!code) {
+    const candidates = await staffRepo.findApproverCandidates(pool, companyId, codes, APPROVER_SCAN_CAP);
+    for (const row of candidates) {
+      if (await bcrypt.compare(pin, row.staff_pin)) {
+        return { staffId: Number(row.staff_id), name: row.staff_name ?? null, self: false };
+      }
+    }
+    throw voidError(`PIN not accepted. Use an admin PIN, or the PIN of staff allowed to ${what}.`, 403);
   }
   const sup = await staffRepo.findStaffByCodeForCompany(pool, companyId, code);
   const pinOk = sup?.staff_pin ? await bcrypt.compare(pin, sup.staff_pin) : false;
@@ -1271,12 +1500,32 @@ async function resolveVoidApprover(authStaff, body) {
   if (Number(sup.role_id) !== ADMIN_ROLE_ID) {
     const { rowCount } = await pool.query(
       `SELECT 1 FROM core.role_permission
-        WHERE company_id = $1 AND role_id = $2 AND permission_code = $3 AND is_allowed = TRUE`,
-      [companyId, sup.role_id, VOID_PERMISSION],
+        WHERE company_id = $1 AND role_id = $2 AND permission_code = ANY($3::text[]) AND is_allowed = TRUE`,
+      [companyId, sup.role_id, codes],
     );
-    if (!rowCount) throw voidError(`${sup.staff_name ?? 'This staff'} is not allowed to cancel bills`, 403);
+    if (!rowCount) throw voidError(`${sup.staff_name ?? 'This staff'} is not allowed to ${what}`, 403);
   }
-  return { staffId: Number(sup.staff_id), name: sup.staff_name ?? null };
+  return { staffId: Number(sup.staff_id), name: sup.staff_name ?? null, self: false };
+}
+
+const resolveVoidApprover = (authStaff, body) => resolveApprover(authStaff, body, VOID_FEATURE, 'cancel bills');
+
+/**
+ * Till actions a cashier needs the POS feature switched on for (ERP → Handle Permissions), else an
+ * admin / supervisor PIN. ponytail: approval is checked when the till opens the action; the bill
+ * save does not re-check (no original price on the line). Server-side save check = next step if needed.
+ */
+const GUARDED_ACTIONS = {
+  discount:     { feature: 'pos.discount',     what: 'give discounts' },
+  price_change: { feature: 'pos.price_change', what: 'change prices' },
+};
+
+/** POST /counter-pos/supervisor/approve — { action, supervisorCode?, supervisorPin? } */
+export async function approveAction(authStaff, body) {
+  const rule = GUARDED_ACTIONS[String(body?.action ?? '')];
+  if (!rule) throw voidError('Unknown action');
+  const approver = await resolveApprover(authStaff, body, rule.feature, rule.what);
+  return { approved: true, action: body.action, approverName: approver.name, self: approver.self };
 }
 
 /** Header must be a posted counter sale that no counter close has taken yet. */
@@ -1324,6 +1573,7 @@ async function reverseBillStock(client, { companyId, salesId, createdBy, product
     if (isSchemaMismatch(err)) return;
     throw err;
   }
+  const stationId = rows.length ? await billStationId(client, companyId, salesId) : null;
   for (const r of rows) {
     let back = -Number(r.net_qty);
     if (maxQty != null) back = Math.min(back, Math.abs(num(maxQty)));
@@ -1335,6 +1585,7 @@ async function reverseBillStock(client, { companyId, salesId, createdBy, product
       unitCost: num(r.unit_cost), unitPrice: 0,
       createdBy,
     });
+    await adjustStationRemaining(client, { companyId, stationId, productId: Number(r.product_id), delta: back });
   }
 }
 
@@ -1377,6 +1628,7 @@ export async function voidBill(authStaff, salesId, body) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const money = await moneyRounder(client, companyId);
     const bill = await repo.lockPostedBillForVoid(client, companyId, stationId, sid);
     assertVoidable(bill, sid);
     const branchId = Number(bill.branch_id);
@@ -1426,6 +1678,7 @@ export async function voidBillItem(authStaff, salesId, salesChildId, body) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const money = await moneyRounder(client, companyId);
     const bill = await repo.lockPostedBillForVoid(client, companyId, stationId, sid);
     assertVoidable(bill, sid);
     const mode = normalizeBillPaymentMode(bill.payment_mode);
@@ -1488,4 +1741,15 @@ export async function voidBillItem(authStaff, salesId, salesChildId, body) {
   } finally {
     client.release();
   }
+}
+
+/** Counter stations of the company — reprint counter picker. */
+export async function listCounterStations(authStaff) {
+  const rows = await repo.listCounterStations(pool, Number(authStaff.company_id));
+  return rows.map(r => ({
+    stationId:   Number(r.station_id),
+    stationName: r.station_name ?? null,
+    counterNo:   r.counter_no != null ? Number(r.counter_no) : null,
+    branchName:  r.branch_name ?? null,
+  }));
 }

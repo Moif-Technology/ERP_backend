@@ -25,6 +25,18 @@ export async function getSaleLineProductDetails(req, res) {
   }
 }
 
+export async function listProductSales(req, res) {
+  try {
+    const sales = await saleEntryService.listProductSales(pool, req.authStaff, req.query);
+    return res.json({ sales });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ message: err.message });
+    if (err.code === '42P01') return res.status(503).json({ message: 'Sales tables not installed.' });
+    console.error(err);
+    return res.status(500).json({ message: 'Could not load product sales' });
+  }
+}
+
 export async function listSales(req, res) {
   try {
     const rows = await saleEntryService.listSales(pool, req.authStaff, req.query);

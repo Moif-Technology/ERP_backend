@@ -2,6 +2,7 @@ import { withTransaction } from '../../config/db.js';
 import { requireBranchId, requireCompanyId, trimOrNull, toIntOrNull } from '../../utils/crmHelpers.js';
 import * as repo from '../repositories/invoice.repository.js';
 import { nextDocNo } from '../../shared/services/docSequence.service.js';
+import { getCompanyDecimals, roundTo } from '../../utils/money.js';
 
 const VAT_RATE = 0.05;
 
@@ -108,7 +109,7 @@ async function fetchAutoLines(pool, companyId, branchId, jobCardId, jcNo) {
   return lines;
 }
 
-function calcAmounts(lines, discount = 0) {
+function calcAmounts(lines, discount = 0, dp = 2) {
   const labourAmount = lines.filter(l => l.lineType === 'LABOUR').reduce((s, l) => s + l.amount, 0);
   const sparesAmount = lines.filter(l => l.lineType === 'SPARE').reduce((s, l) => s + l.amount, 0);
   const subletAmount = lines.filter(l => l.lineType === 'SUBLET').reduce((s, l) => s + l.amount, 0);
@@ -116,7 +117,7 @@ function calcAmounts(lines, discount = 0) {
   const lubricantAmount = lines.filter(l => l.lineType === 'LUBRICANT').reduce((s, l) => s + l.amount, 0);
   const grossAmount = labourAmount + sparesAmount + subletAmount + consumableAmount + lubricantAmount;
   const afterDiscount = grossAmount - discount;
-  const vatAmount = Math.round(afterDiscount * VAT_RATE * 100) / 100;
+  const vatAmount = roundTo(afterDiscount * VAT_RATE, dp);
   const totalAmount = afterDiscount + vatAmount;
   return { labourAmount, sparesAmount, subletAmount, consumableAmount, lubricantAmount, grossAmount, vatAmount, totalAmount };
 }
@@ -167,7 +168,7 @@ export async function createInvoice(pool, body, authStaff) {
   })) : [];
 
   const lines = autoLines.length > 0 ? autoLines : manualLines;
-  const amounts = calcAmounts(lines, discount);
+  const amounts = calcAmounts(lines, discount, await getCompanyDecimals(pool, companyId));
 
   return withTransaction(async (client) => {
     const invoiceNo = await nextDocNo(client, { companyId, branchId, sequenceCode: 'GARAGE_INVOICE', fiscalYear: new Date().getFullYear() });
@@ -206,7 +207,7 @@ export async function updateInvoice(pool, id, body, authStaff) {
     refId: toIntOrNull(l.refId),
   })) : existing.lines;
 
-  const amounts = calcAmounts(lines, discount);
+  const amounts = calcAmounts(lines, discount, await getCompanyDecimals(pool, companyId));
 
   return withTransaction(async (client) => {
     const header = await repo.updateInvoiceAmounts(client, companyId, branchId, Number(id), { ...amounts, discount, modifiedBy });

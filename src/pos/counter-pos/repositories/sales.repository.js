@@ -677,7 +677,7 @@ export async function listPostedSales(pool, {
   return rows;
 }
 
-/** Single posted bill header + line items for sales viewer detail. */
+/** Single posted bill header + line items for sales viewer detail. stationId null = any counter. */
 export async function getPostedBillDetail(pool, companyId, stationId, salesId) {
   const { rows: masters } = await pool.query(
     `SELECT
@@ -720,10 +720,13 @@ export async function getPostedBillDetail(pool, companyId, stationId, salesId) {
        co.company_address,
        co.phone AS company_phone,
        br.branch_name,
+       stn.station_name,
        cc.close_no AS counter_close_no
      FROM ops.sales_master sm
      LEFT JOIN biz.customer_master cm
        ON cm.company_id = sm.company_id AND cm.customer_id = sm.customer_id
+     LEFT JOIN core.station_master stn
+       ON stn.company_id = sm.company_id AND stn.station_id = sm.station_id
      LEFT JOIN core.staff_master st
        ON st.company_id = sm.company_id AND st.staff_id = sm.staff_id
      LEFT JOIN core.company_master co
@@ -737,7 +740,7 @@ export async function getPostedBillDetail(pool, companyId, stationId, salesId) {
             ELSE NULL
           END
      WHERE sm.company_id = $1
-       AND sm.station_id = $2
+       AND ($2::bigint IS NULL OR sm.station_id = $2)
        AND sm.sales_id   = $3
        AND sm.post_status IN ('POSTED', 'CANCELLED')
        AND COALESCE(sm.hold_status, '') NOT IN ('HOLD', 'DELIVERY', 'CANCELLED')`,
@@ -906,4 +909,53 @@ export async function insertVoidLog(client, v) {
       v.reason, v.voidBy, v.voidByStaffId ?? null,
     ],
   );
+}
+
+/* ── Returns against a sale bill (ops.sales_master.return_sales_id) ───── */
+
+/** Qty per product/group on a bill. RETURN bills linked to it are counted the same way. */
+export async function getSaleLineQty(db, companyId, salesId) {
+  const { rows } = await db.query(
+    `SELECT product_id, group_id, SUM(ABS(qty)) AS qty
+       FROM ops.sales_child
+      WHERE company_id = $1 AND sales_id = $2
+      GROUP BY product_id, group_id`,
+    [companyId, salesId],
+  );
+  return rows;
+}
+
+/** Qty already returned against a sale bill (every RETURN bill pointing at it), per product/group. */
+export async function getReturnedQtyForSale(db, companyId, salesId) {
+  const { rows } = await db.query(
+    `SELECT c.product_id, c.group_id, SUM(ABS(c.qty)) AS qty
+       FROM ops.sales_master m
+       JOIN ops.sales_child c ON c.company_id = m.company_id AND c.sales_id = m.sales_id
+      WHERE m.company_id = $1 AND m.return_sales_id = $2
+        AND UPPER(COALESCE(TRIM(m.transaction_type), '')) = 'RETURN'
+        AND UPPER(COALESCE(m.post_status, '')) <> 'CANCELLED'
+      GROUP BY c.product_id, c.group_id`,
+    [companyId, salesId],
+  );
+  return rows;
+}
+
+export async function setReturnOfSalesId(client, companyId, salesId, returnOfSalesId) {
+  await client.query(
+    `UPDATE ops.sales_master SET return_sales_id = $3 WHERE company_id = $1 AND sales_id = $2`,
+    [companyId, salesId, returnOfSalesId],
+  );
+}
+
+/** Active counter stations of the company — reprint counter picker. */
+export async function listCounterStations(pool, companyId) {
+  const { rows } = await pool.query(
+    `SELECT sm.station_id, sm.station_name, sm.counter_no, bm.branch_name
+     FROM core.station_master sm
+     LEFT JOIN core.branch_master bm ON bm.company_id = sm.company_id AND bm.branch_id = sm.branch_id
+     WHERE sm.company_id = $1 AND sm.station_type = 'COUNTER_POS' AND sm.is_deleted = FALSE
+     ORDER BY sm.counter_no NULLS LAST, sm.station_name`,
+    [companyId],
+  );
+  return rows;
 }

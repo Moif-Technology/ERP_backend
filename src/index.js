@@ -32,6 +32,7 @@ import { reportRouter } from './backoffice/routes/report.routes.js';
 import { saleEntryRouter } from './backoffice/routes/saleEntry.routes.js';
 import { stockEntryRouter } from './backoffice/routes/stockEntry.routes.js';
 import { stockTransferRouter } from './backoffice/routes/stockTransfer.routes.js';
+import { stationAllocationRouter } from './backoffice/routes/stationAllocation.routes.js';
 import { subGroupRouter } from './backoffice/routes/subGroup.routes.js';
 import { subSubGroupRouter } from './backoffice/routes/subSubGroup.routes.js';
 import { supplierRouter } from './backoffice/routes/supplier.routes.js';
@@ -106,6 +107,7 @@ import { serviceTaskBoardRouter } from './service/routes/caseTaskBoard.routes.js
 import { serviceDocumentsRouter } from './service/routes/caseDocuments.routes.js';
 import { servicePaymentsRouter } from './service/routes/casePayments.routes.js';
 import { serviceDashboardRouter, serviceExpiryRouter } from './service/routes/serviceDashboard.routes.js';
+import { assetRouter } from './asset/routes/asset.routes.js';
 import { featureAdminRouter } from './core/routes/featureAdmin.routes.js';
 import { toolsRouter } from './tools/routes/tools.routes.js';
 import { dashboardRouter } from './salonLaundryDashboard/dashboard.routes.js';
@@ -188,6 +190,8 @@ app.use('/api/counter-pos/device/enroll', authLimiter);
 app.use('/api/counter-pos/device/stations', authLimiter);
 app.use('/api/counter-pos/staff-list', authLimiter);
 app.use('/api/counter-pos/pin-login', authLimiter);
+// Supervisor code + PIN check (discount / price change approval) — throttle PIN guessing.
+app.use('/api/counter-pos/supervisor', authLimiter);
 app.use('/api/pos/device/enroll', authLimiter);
 app.use('/api/pos/device/stations', authLimiter);
 app.use('/api/pos/device/staff-list', authLimiter);
@@ -286,6 +290,7 @@ app.use('/api/app-parameters', appParameterRouter);
 app.use('/api/vouchers', voucherRouter);
 app.use('/api/stock-entries', stockEntryRouter);
 app.use('/api/stock-transfers', stockTransferRouter);
+app.use('/api/station-allocations', stationAllocationRouter);
 app.use('/api/reports', reportRouter);
 app.use('/api/deals-offers', dealsOffersRouter);
 // Device-token routes must come first: hrRouter requires a staff JWT, and the
@@ -316,6 +321,7 @@ app.use('/api/service/documents',  serviceDocumentsRouter);
 app.use('/api/service/payments',   servicePaymentsRouter);
 app.use('/api/service/dashboard',  serviceDashboardRouter);
 app.use('/api/service/expiry',     serviceExpiryRouter);
+app.use('/api/asset',              assetRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/feature-admin', featureAdminRouter);
 // Garage feature gate — applies to every /api/garage/* route.

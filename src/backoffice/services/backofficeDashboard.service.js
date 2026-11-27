@@ -15,7 +15,12 @@ function parseDate(value, fallback) {
 
 export async function getBackofficeDashboard(pool, authStaff, query = {}) {
   const companyId = Number(authStaff.company_id);
-  const branchId = Number(authStaff.branch_id);
+  // branchId=all → company-wide (NaN disables the branch filter in the repo);
+  // a numeric branchId (header selector) wins over the login branch.
+  const rawBranch = String(query.branchId ?? '').trim().toLowerCase();
+  const branchId = rawBranch === 'all'
+    ? NaN
+    : (Number(rawBranch) > 0 ? Number(rawBranch) : Number(authStaff.branch_id));
   if (!Number.isFinite(companyId) || companyId < 1) {
     const err = new Error('Invalid session company');
     err.status = 401;
@@ -41,21 +46,31 @@ export async function getBackofficeDashboard(pool, authStaff, query = {}) {
     throw err;
   }
 
+  // Trend charts always cover at least 30 days, so a "today" view still has a trend to show.
+  const trendStart = new Date(`${dateTo}T00:00:00Z`);
+  trendStart.setUTCDate(trendStart.getUTCDate() - 29);
+  const trendFrom = [trendStart.toISOString().slice(0, 10), dateFrom].sort()[0];
+
   const [summary, recentRows, monthlyRows, topProductRows, weeklyRows] = await Promise.all([
     repo.getSummary(pool, { companyId, branchId, dateFrom, dateTo }),
     repo.getRecentSales(pool, { companyId, branchId, dateFrom, dateTo, limit: 5 }),
-    repo.getSalesTrend(pool, { companyId, branchId, dateFrom, dateTo }),
+    repo.getSalesTrend(pool, { companyId, branchId, dateFrom: trendFrom, dateTo }),
     repo.getTopProducts(pool, { companyId, branchId, dateFrom, dateTo, limit: 5 }),
-    repo.getDailySalesTrend(pool, { companyId, branchId, dateFrom, dateTo }),
+    repo.getDailySalesTrend(pool, { companyId, branchId, dateFrom: trendFrom, dateTo }),
   ]);
 
   return {
     period: { dateFrom, dateTo, days: daySpan },
+    trendPeriod: { dateFrom: trendFrom, dateTo },
     today: {
       billCount: num(summary.todaySales.bill_count),
       netSales: money(summary.todaySales.net_sales),
       cashSales: money(summary.todaySales.cash_sales),
       cardSales: money(summary.todaySales.card_sales),
+      salesBills: num(summary.todaySales.sales_bills),
+      grossSales: money(summary.todaySales.gross_sales),
+      returnBills: num(summary.todaySales.return_bills),
+      returnSales: money(summary.todaySales.return_sales),
     },
     setup: {
       products: num(summary.products.total_products),

@@ -34,6 +34,15 @@ export async function getStockAtBranch(req, res) {
   }
 }
 
+export async function listStockAtBranch(req, res) {
+  try {
+    const data = await service.listStockAtBranch(pool, req.query, req.authStaff);
+    return res.json(data);
+  } catch (err) {
+    return handleErr(res, err, 'Could not load branch stock');
+  }
+}
+
 export async function getTransfer(req, res) {
   try {
     const result = await service.getTransfer(pool, req.params.id, req.authStaff);

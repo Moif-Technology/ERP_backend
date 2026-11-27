@@ -1,10 +1,13 @@
 import pg from 'pg';
 import { config } from '../config.js';
+import { trimNumeric } from '../utils/money.js';
 
 // DATE columns (OID 1082) come back as postgres-date Date objects using local-time
 // constructor, which shifts the day when the server runs in a UTC+ timezone.
 // Return the raw 'YYYY-MM-DD' string instead so no timezone conversion occurs.
 pg.types.setTypeParser(1082, (val) => val);
+// NUMERIC (OID 1700): money columns are scale 4 (migration 144); trim "29.2100" → "29.21".
+pg.types.setTypeParser(1700, trimNumeric);
 
 const { Pool } = pg;
 

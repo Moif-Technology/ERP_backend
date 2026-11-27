@@ -8,6 +8,7 @@ import * as salesRepo from '../repositories/sales.repository.js';
 import * as staffRepo from '../repositories/staff.repository.js';
 import * as inventoryRepo from '../repositories/inventory.repository.js';
 import * as customerRepo from '../repositories/customer.repository.js';
+import { getCompanyDecimals } from '../../utils/money.js';
 
 export async function getCounterCloseSummary(pool, { companyId, branchId, date }, authStaff) {
   const client = await pool.connect();
@@ -89,7 +90,8 @@ export async function getSalesByPaymentMethod(pool, { companyId, branchId, fromD
 export async function getStaffPerformance(pool, { companyId, branchId, fromDate, toDate }, authStaff) {
   const client = await pool.connect();
   try {
-    const staff = await staffRepo.getStaffPerformance(client, { companyId, branchId, fromDate, toDate });
+    const dp = await getCompanyDecimals(client, companyId);
+    const staff = await staffRepo.getStaffPerformance(client, { companyId, branchId, fromDate, toDate, dp });
     return { staff };
   } finally {
     client.release();

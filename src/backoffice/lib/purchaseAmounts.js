@@ -1,4 +1,5 @@
 /** Header discount on subtotal; tax recalculated on discounted subtotal (proportional per line). */
+import { roundTo } from '../../utils/money.js';
 
 function round2(n) {
   return Math.round(Number(n) * 100) / 100;
@@ -9,33 +10,35 @@ function num(value, fallback = 0) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-function lineSubAndRate(line) {
+function lineSubAndRate(line, dp) {
   return {
-    sub: round2(num(line.subtotalAmount ?? line.subTotal ?? line.subtotal_amount, 0)),
+    sub: roundTo(num(line.subtotalAmount ?? line.subTotal ?? line.subtotal_amount, 0), dp),
     rate: round2(num(line.inputTax1Rate ?? line.vatPct ?? line.taxPercent ?? line.input_tax_1_rate, 0)),
   };
 }
 
-export function computeHeaderDiscount(subSum, headerDiscAmt, headerDiscPct) {
-  const base = round2(subSum);
-  return round2(num(headerDiscAmt, 0) + base * (num(headerDiscPct, 0) / 100));
+/** `dp` = company money decimals (default 2). */
+export function computeHeaderDiscount(subSum, headerDiscAmt, headerDiscPct, dp = 2) {
+  const base = roundTo(subSum, dp);
+  return roundTo(num(headerDiscAmt, 0) + base * (num(headerDiscPct, 0) / 100), dp);
 }
 
 /**
  * @param {Array<{ subtotalAmount?, subTotal?, vatPct?, inputTax1Rate? }>} lines
  */
-export function computePurchaseAmounts(lines, { headerDiscAmt = 0, headerDiscPct = 0, roundOff = 0 } = {}) {
-  const items = (lines || []).map(lineSubAndRate);
-  const baseSub = round2(items.reduce((s, x) => s + x.sub, 0));
+export function computePurchaseAmounts(lines, { headerDiscAmt = 0, headerDiscPct = 0, roundOff = 0, dp = 2 } = {}) {
+  const round = (v) => roundTo(v, dp);
+  const items = (lines || []).map((line) => lineSubAndRate(line, dp));
+  const baseSub = round(items.reduce((s, x) => s + x.sub, 0));
   const absBase = Math.abs(baseSub);
-  const headerDiscUnsigned = computeHeaderDiscount(absBase, headerDiscAmt, headerDiscPct);
+  const headerDiscUnsigned = computeHeaderDiscount(absBase, headerDiscAmt, headerDiscPct, dp);
   const headerDisc = baseSub < 0 ? -headerDiscUnsigned : headerDiscUnsigned;
 
   let subAfterDisc;
   if (baseSub >= 0) {
-    subAfterDisc = round2(Math.max(0, baseSub - headerDisc));
+    subAfterDisc = round(Math.max(0, baseSub - headerDisc));
   } else {
-    subAfterDisc = round2(-Math.max(0, absBase - Math.abs(headerDisc)));
+    subAfterDisc = round(-Math.max(0, absBase - Math.abs(headerDisc)));
   }
 
   const ratio = absBase > 0.0001 ? Math.abs(subAfterDisc) / absBase : 0;
@@ -44,17 +47,17 @@ export function computePurchaseAmounts(lines, { headerDiscAmt = 0, headerDiscPct
   let taxableSubAfter = 0;
   let exemptSubAfter = 0;
   for (const item of items) {
-    const adjSub = round2(item.sub * ratio);
-    const tax = round2(adjSub * (item.rate / 100));
+    const adjSub = round(item.sub * ratio);
+    const tax = round(adjSub * (item.rate / 100));
     sumTax += tax;
     if (item.rate > 0.001) taxableSubAfter += adjSub;
     else exemptSubAfter += adjSub;
   }
-  sumTax = round2(sumTax);
-  taxableSubAfter = round2(taxableSubAfter);
-  exemptSubAfter = round2(exemptSubAfter);
+  sumTax = round(sumTax);
+  taxableSubAfter = round(taxableSubAfter);
+  exemptSubAfter = round(exemptSubAfter);
   const totalAmount = subAfterDisc;
-  const net = round2(subAfterDisc + sumTax + num(roundOff, 0));
+  const net = round(subAfterDisc + sumTax + num(roundOff, 0));
 
   return {
     baseSub,
@@ -64,21 +67,21 @@ export function computePurchaseAmounts(lines, { headerDiscAmt = 0, headerDiscPct
     taxableSubAfter,
     exemptSubAfter,
     totalAmount,
-    totalBeforeRound: round2(subAfterDisc + sumTax),
+    totalBeforeRound: round(subAfterDisc + sumTax),
     net,
     ratio,
   };
 }
 
-export function resolveHeaderDiscountFromBody(body, subSum) {
-  const headerDiscAmt = round2(num(body.headerDiscAmt, 0));
+export function resolveHeaderDiscountFromBody(body, subSum, dp = 2) {
+  const headerDiscAmt = roundTo(num(body.headerDiscAmt, 0), dp);
   const headerDiscPct = round2(num(body.headerDiscPct ?? body.discountPercentage ?? body.discPct, 0));
   if (body.headerDiscAmt != null || body.headerDiscPct != null) {
-    return { headerDiscAmt, headerDiscPct, headerDisc: computeHeaderDiscount(subSum, headerDiscAmt, headerDiscPct) };
+    return { headerDiscAmt, headerDiscPct, headerDisc: computeHeaderDiscount(subSum, headerDiscAmt, headerDiscPct, dp) };
   }
   return {
-    headerDiscAmt: round2(num(body.discountAmount, 0)),
+    headerDiscAmt: roundTo(num(body.discountAmount, 0), dp),
     headerDiscPct: 0,
-    headerDisc: round2(num(body.discountAmount, 0)),
+    headerDisc: roundTo(num(body.discountAmount, 0), dp),
   };
 }

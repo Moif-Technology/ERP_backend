@@ -1,3 +1,5 @@
+import { getCompanyDecimals } from '../../utils/money.js';
+
 function n(v, fallback = 0) {
   const x = Number(v);
   return Number.isFinite(x) ? x : fallback;
@@ -39,7 +41,8 @@ export async function listDiscountEntries(pool, companyId, branchId) {
      ORDER BY created_at DESC`,
     [companyId, branchId]
   );
-  return rows.map(mapDiscountEntry);
+  const dp = await getCompanyDecimals(pool, companyId);
+  return rows.map((r) => mapDiscountEntry(r, dp));
 }
 
 export async function insertDiscountEntry(pool, companyId, branchId, params, createdBy) {
@@ -62,7 +65,7 @@ export async function insertDiscountEntry(pool, companyId, branchId, params, cre
       s(createdBy),
     ]
   );
-  return mapDiscountEntry(rows[0]);
+  return mapDiscountEntry(rows[0], await getCompanyDecimals(pool, companyId));
 }
 
 export async function updateDiscountEntry(pool, companyId, id, params, modifiedBy) {
@@ -86,7 +89,7 @@ export async function updateDiscountEntry(pool, companyId, id, params, modifiedB
       s(modifiedBy),
     ]
   );
-  return rows[0] ? mapDiscountEntry(rows[0]) : null;
+  return rows[0] ? mapDiscountEntry(rows[0], await getCompanyDecimals(pool, companyId)) : null;
 }
 
 export async function deleteDiscountEntry(pool, companyId, id) {
@@ -105,7 +108,7 @@ export async function deleteAllDiscountEntries(pool, companyId, branchId) {
   );
 }
 
-function mapDiscountEntry(r) {
+function mapDiscountEntry(r, dp = 2) {
   return {
     id: String(r.discount_entry_id),
     discountEntryId: Number(r.discount_entry_id),
@@ -113,14 +116,14 @@ function mapDiscountEntry(r) {
     shortDescription: r.short_description ?? '',
     packetDescription: r.packet_description ?? '',
     presentQty: String(r.present_qty ?? 0),
-    sellPrice: Number(r.sell_price ?? 0).toFixed(2),
-    disPrice: Number(r.dis_price ?? 0).toFixed(2),
-    disSellPrice: Number(r.dis_sell_price ?? 0).toFixed(2),
+    sellPrice: Number(r.sell_price ?? 0).toFixed(dp),
+    disPrice: Number(r.dis_price ?? 0).toFixed(dp),
+    disSellPrice: Number(r.dis_sell_price ?? 0).toFixed(dp),
     discPct: String(r.disc_pct ?? 0),
     taxPct: String(r.tax_pct ?? 0),
-    tax: Number(r.tax_amount ?? 0).toFixed(2),
-    priceWithTax: Number(r.price_with_tax ?? 0).toFixed(2),
-    disAmt: Number(r.dis_amount ?? 0).toFixed(2),
+    tax: Number(r.tax_amount ?? 0).toFixed(dp),
+    priceWithTax: Number(r.price_with_tax ?? 0).toFixed(dp),
+    disAmt: Number(r.dis_amount ?? 0).toFixed(dp),
     supplier: r.supplier ?? '',
     productBrand: r.product_brand ?? '',
     group: r.group_name ?? '',
@@ -129,7 +132,7 @@ function mapDiscountEntry(r) {
     discTo: toIsoDateString(r.disc_to),
     pktQty: String(r.present_qty ?? 0),
     pktDetails: r.packet_description ?? '',
-    sellingPrice: Number(r.sell_price ?? 0).toFixed(2),
+    sellingPrice: Number(r.sell_price ?? 0).toFixed(dp),
   };
 }
 
@@ -146,7 +149,8 @@ export async function listGiftVouchers(pool, companyId, branchId) {
      ORDER BY created_at DESC`,
     [companyId, branchId]
   );
-  return rows.map(mapGiftVoucher);
+  const dp = await getCompanyDecimals(pool, companyId);
+  return rows.map((r) => mapGiftVoucher(r, dp));
 }
 
 export async function insertGiftVoucher(pool, companyId, branchId, params, createdBy) {
@@ -167,7 +171,7 @@ export async function insertGiftVoucher(pool, companyId, branchId, params, creat
       s(createdBy),
     ]
   );
-  return mapGiftVoucher(rows[0]);
+  return mapGiftVoucher(rows[0], await getCompanyDecimals(pool, companyId));
 }
 
 export async function updateGiftVoucher(pool, companyId, id, params, modifiedBy) {
@@ -189,7 +193,7 @@ export async function updateGiftVoucher(pool, companyId, id, params, modifiedBy)
       s(modifiedBy),
     ]
   );
-  return rows[0] ? mapGiftVoucher(rows[0]) : null;
+  return rows[0] ? mapGiftVoucher(rows[0], await getCompanyDecimals(pool, companyId)) : null;
 }
 
 export async function deleteGiftVoucher(pool, companyId, id) {
@@ -208,7 +212,7 @@ export async function deleteAllGiftVouchers(pool, companyId, branchId) {
   );
 }
 
-function mapGiftVoucher(r) {
+function mapGiftVoucher(r, dp = 2) {
   return {
     id: String(r.gift_voucher_id),
     giftVoucherId: Number(r.gift_voucher_id),
@@ -216,9 +220,9 @@ function mapGiftVoucher(r) {
     shortDescription: r.short_description ?? '',
     packetDescription: r.packet_description ?? '',
     presentQty: String(r.present_qty ?? 0),
-    sellPrice: Number(r.sell_price ?? 0).toFixed(2),
-    disPrice: Number(r.dis_price ?? 0).toFixed(2),
-    disSellPrice: Number(r.dis_sell_price ?? 0).toFixed(2),
+    sellPrice: Number(r.sell_price ?? 0).toFixed(dp),
+    disPrice: Number(r.dis_price ?? 0).toFixed(dp),
+    disSellPrice: Number(r.dis_sell_price ?? 0).toFixed(dp),
     discPct: String(r.disc_pct ?? 0),
     supplier: r.supplier ?? '',
     productBrand: r.product_brand ?? '',
@@ -252,7 +256,8 @@ export async function listOfferPackets(pool, companyId, branchId) {
      ORDER BY created_at DESC`,
     [companyId, branchId]
   );
-  return packets.map(mapOfferPacket);
+  const dp = await getCompanyDecimals(pool, companyId);
+  return packets.map((r) => mapOfferPacket(r, dp));
 }
 
 export async function getOfferPacketWithLines(pool, companyId, id) {
@@ -266,7 +271,8 @@ export async function getOfferPacketWithLines(pool, companyId, id) {
     `SELECT * FROM ops.offer_packet_line WHERE offer_packet_id = $1 ORDER BY line_id`,
     [id]
   );
-  return { ...mapOfferPacket(packets[0]), lines: lines.map(mapOfferPacketLine) };
+  const dp = await getCompanyDecimals(pool, companyId);
+  return { ...mapOfferPacket(packets[0], dp), lines: lines.map((r) => mapOfferPacketLine(r, dp)) };
 }
 
 export async function insertOfferPacket(pool, companyId, branchId, header, lines, createdBy) {
@@ -308,7 +314,7 @@ export async function insertOfferPacket(pool, companyId, branchId, header, lines
       );
     }
   }
-  return mapOfferPacket(packet);
+  return mapOfferPacket(packet, await getCompanyDecimals(pool, companyId));
 }
 
 export async function deleteOfferPacket(pool, companyId, id) {
@@ -319,7 +325,7 @@ export async function deleteOfferPacket(pool, companyId, id) {
   );
 }
 
-function mapOfferPacket(r) {
+function mapOfferPacket(r, dp = 2) {
   const unitCost = Number(r.unit_cost ?? 0);
   const unitPrice = Number(r.unit_price ?? 0);
   const sellingPrice = Number(r.selling_price ?? 0);
@@ -336,10 +342,10 @@ function mapOfferPacket(r) {
     productBrand: r.product_brand ?? '',
     pktDetails: r.pkt_details ?? '',
     pktQty: String(r.pkt_qty ?? 0),
-    unitCost: unitCost.toFixed(2),
-    lastPurchase: Number(r.last_purchase ?? 0).toFixed(2),
-    unitPrice: unitPrice.toFixed(2),
-    sellingPrice: sellingPrice.toFixed(2),
+    unitCost: unitCost.toFixed(dp),
+    lastPurchase: Number(r.last_purchase ?? 0).toFixed(dp),
+    unitPrice: unitPrice.toFixed(dp),
+    sellingPrice: sellingPrice.toFixed(dp),
     productType: r.product_type ?? '',
     location: r.location_code ?? '',
     marginPct: marginPct.toFixed(2),
@@ -349,19 +355,19 @@ function mapOfferPacket(r) {
   };
 }
 
-function mapOfferPacketLine(r) {
+function mapOfferPacketLine(r, dp = 2) {
   return {
     id: String(r.line_id),
     lineId: Number(r.line_id),
     barcode: r.barcode ?? '',
     shortDescription: r.short_description ?? '',
     unit: r.unit ?? '',
-    unitCost: Number(r.unit_cost ?? 0).toFixed(2),
-    unitPrice: Number(r.unit_price ?? 0).toFixed(2),
+    unitCost: Number(r.unit_cost ?? 0).toFixed(dp),
+    unitPrice: Number(r.unit_price ?? 0).toFixed(dp),
     qty: String(r.qty ?? 0),
     packetQty: String(r.packet_qty ?? 0),
-    totalCost: Number(r.total_cost ?? 0).toFixed(2),
-    totalPrice: Number(r.total_price ?? 0).toFixed(2),
+    totalCost: Number(r.total_cost ?? 0).toFixed(dp),
+    totalPrice: Number(r.total_price ?? 0).toFixed(dp),
   };
 }
 
@@ -376,7 +382,8 @@ export async function listPackingEntries(pool, companyId, branchId) {
      ORDER BY created_at DESC`,
     [companyId, branchId]
   );
-  return rows.map(mapPackingEntry);
+  const dp = await getCompanyDecimals(pool, companyId);
+  return rows.map((r) => mapPackingEntry(r, dp));
 }
 
 export async function insertPackingEntry(pool, companyId, branchId, params, createdBy) {
@@ -397,7 +404,7 @@ export async function insertPackingEntry(pool, companyId, branchId, params, crea
       s(createdBy),
     ]
   );
-  return mapPackingEntry(rows[0]);
+  return mapPackingEntry(rows[0], await getCompanyDecimals(pool, companyId));
 }
 
 export async function updatePackingEntry(pool, companyId, id, params) {
@@ -416,7 +423,7 @@ export async function updatePackingEntry(pool, companyId, id, params) {
       unitPrice, n(params.qtyOnHand || params.pktQty), offerQty, Number(amount).toFixed(4),
     ]
   );
-  return rows[0] ? mapPackingEntry(rows[0]) : null;
+  return rows[0] ? mapPackingEntry(rows[0], await getCompanyDecimals(pool, companyId)) : null;
 }
 
 export async function deletePackingEntry(pool, companyId, id) {
@@ -435,7 +442,7 @@ export async function deleteAllPackingEntries(pool, companyId, branchId) {
   );
 }
 
-function mapPackingEntry(r) {
+function mapPackingEntry(r, dp = 2) {
   const uPrice = Number(r.unit_price ?? 0);
   const oQty = Number(r.offer_qty ?? 0);
   return {
@@ -445,13 +452,13 @@ function mapPackingEntry(r) {
     shortDescription: r.short_description ?? '',
     pktDetails: r.packing_details ?? '',
     packingDetails: r.packing_details ?? '',
-    rate: uPrice.toFixed(2),
-    unitPrice: uPrice.toFixed(2),
+    rate: uPrice.toFixed(dp),
+    unitPrice: uPrice.toFixed(dp),
     pktQty: String(r.qty_on_hand ?? 0),
     qtyOnHand: String(r.qty_on_hand ?? 0),
     offerPackQty: '0',
     offerQty: String(oQty),
-    amount: Number(r.amount ?? 0).toFixed(2),
+    amount: Number(r.amount ?? 0).toFixed(dp),
   };
 }
 
@@ -466,7 +473,8 @@ export async function listUnpackingEntries(pool, companyId, branchId) {
      ORDER BY created_at DESC`,
     [companyId, branchId]
   );
-  return rows.map(mapUnpackingEntry);
+  const dp = await getCompanyDecimals(pool, companyId);
+  return rows.map((r) => mapUnpackingEntry(r, dp));
 }
 
 export async function insertUnpackingEntry(pool, companyId, branchId, params, createdBy) {
@@ -487,7 +495,7 @@ export async function insertUnpackingEntry(pool, companyId, branchId, params, cr
       s(createdBy),
     ]
   );
-  return mapUnpackingEntry(rows[0]);
+  return mapUnpackingEntry(rows[0], await getCompanyDecimals(pool, companyId));
 }
 
 export async function updateUnpackingEntry(pool, companyId, id, params) {
@@ -506,7 +514,7 @@ export async function updateUnpackingEntry(pool, companyId, id, params) {
       unitPrice, n(params.qtyOnHand || params.pktQty), looseQty, Number(amount).toFixed(4),
     ]
   );
-  return rows[0] ? mapUnpackingEntry(rows[0]) : null;
+  return rows[0] ? mapUnpackingEntry(rows[0], await getCompanyDecimals(pool, companyId)) : null;
 }
 
 export async function deleteUnpackingEntry(pool, companyId, id) {
@@ -525,7 +533,7 @@ export async function deleteAllUnpackingEntries(pool, companyId, branchId) {
   );
 }
 
-function mapUnpackingEntry(r) {
+function mapUnpackingEntry(r, dp = 2) {
   const uPrice = Number(r.unit_price ?? 0);
   return {
     id: String(r.unpacking_id),
@@ -534,12 +542,12 @@ function mapUnpackingEntry(r) {
     shortDescription: r.short_description ?? '',
     pktDetails: r.packing_details ?? '',
     packingDetails: r.packing_details ?? '',
-    rate: uPrice.toFixed(2),
-    unitPrice: uPrice.toFixed(2),
+    rate: uPrice.toFixed(dp),
+    unitPrice: uPrice.toFixed(dp),
     pktQty: String(r.qty_on_hand ?? 0),
     qtyOnHand: String(r.qty_on_hand ?? 0),
     unpackQty: '0',
     looseQty: String(r.loose_qty ?? 0),
-    amount: Number(r.amount ?? 0).toFixed(2),
+    amount: Number(r.amount ?? 0).toFixed(dp),
   };
 }

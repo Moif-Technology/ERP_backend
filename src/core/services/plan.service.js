@@ -22,6 +22,7 @@ const SOFTWARE_TYPE_HIGHLIGHTS = {
   HR:         ['Employees & documents', 'Attendance & shifts', 'Leave management'],
   CRM:        ['Leads & opportunities', 'Follow-ups & interactions', 'CRM reports'],
   SERVICE:    ['Service jobs & case tracking', 'Job status & assignment', 'ERP Backoffice'],
+  ASSET:      ['Asset register with barcode labels', 'Scan out / in to customers & employees', 'Damage tracking & movement reports'],
   SALON:      ['Salon POS (chairs, service jobs, billing)', 'Per-stylist assignment & commission', 'Retail products alongside services'],
 };
 
