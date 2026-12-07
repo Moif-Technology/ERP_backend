@@ -77,7 +77,7 @@ export async function updateCompanyProfile(pool, companyId, fields) {
   const {
     companyName, companyAddress, contactPerson, phone, email, website,
     vatTrn, vatEnabled, tradeLicense, poBox, city, country,
-    logoData, currency, fiscalYearStart, decimalPlaces,
+    logoData, removeLogo, currency, fiscalYearStart, decimalPlaces,
   } = fields;
   const { rows } = await pool.query(
     `UPDATE core.company_master SET
@@ -92,7 +92,7 @@ export async function updateCompanyProfile(pool, companyId, fields) {
        po_box              = $9,
        city                = $10,
        country             = $11,
-       logo_data           = COALESCE($12, logo_data),
+       logo_data           = CASE WHEN $18 THEN NULL ELSE COALESCE($12, logo_data) END,
        currency            = $13,
        fiscal_year_start   = $14,
        decimal_places      = $15,
@@ -115,6 +115,7 @@ export async function updateCompanyProfile(pool, companyId, fields) {
       decimalPlaces != null ? Number(decimalPlaces) : 2,
       companyId,
       vatEnabled == null ? null : Boolean(vatEnabled),
+      removeLogo === true,
     ]
   );
   return rows[0] || null;

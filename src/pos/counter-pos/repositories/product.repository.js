@@ -3,6 +3,17 @@
  */
 import { ensureInventoryRow } from '../../../backoffice/repositories/stockTransfer.repository.js';
 
+// Net price the till rebuilds the shelf price from (round(net × (1 + VAT))). unit_price is stored at
+// company decimals, which misses the shelf price ~5% of the time (0.31 → 0.30 → 0.32), so send the
+// unrounded net of price_with_vat instead — every till version then lands on the exact shelf price.
+function tillUnitPrice(row) {
+  const net = row.unit_price != null ? Number(row.unit_price) : 0;
+  const gross = Number(row.price_with_vat);
+  const rate = Number(row.output_tax_1_rate);
+  if (!(gross > 0) || !(rate > 0)) return net;
+  return gross / (1 + rate / 100);
+}
+
 function mapProduct(row) {
   return {
     productId:   Number(row.product_id),
@@ -16,7 +27,7 @@ function mapProduct(row) {
     subgroupId:  row.subgroup_id != null ? Number(row.subgroup_id) : null,
     stockType:   row.stock_type ?? null,
     inventory: {
-      unitPrice:           row.unit_price           != null ? Number(row.unit_price)           : 0,
+      unitPrice:           tillUnitPrice(row),
       minimumRetailPrice:  row.minimum_retail_price  != null ? Number(row.minimum_retail_price)  : 0,
       maximumRetailPrice:  row.maximum_retail_price  != null ? Number(row.maximum_retail_price)  : 0,
       qtyOnHand:           row.qty_on_hand           != null ? Number(row.qty_on_hand)           : 0,
@@ -41,7 +52,7 @@ function sellableProducts(catalogAll) {
   if (!catalogAll) {
     return `SELECT ${PRODUCT_COLS},
             i.unit_price, i.minimum_retail_price, i.maximum_retail_price,
-            i.qty_on_hand, i.output_tax_1_rate
+            i.qty_on_hand, i.output_tax_1_rate, i.price_with_vat
      FROM core.product_master m
      INNER JOIN core.product_inventory i
        ON m.company_id = i.company_id AND m.product_id = i.product_id
@@ -55,12 +66,13 @@ function sellableProducts(catalogAll) {
             COALESCE(i.minimum_retail_price, w.minimum_retail_price) AS minimum_retail_price,
             COALESCE(i.maximum_retail_price, w.maximum_retail_price) AS maximum_retail_price,
             COALESCE(i.qty_on_hand, 0)                               AS qty_on_hand,
-            COALESCE(i.output_tax_1_rate, w.output_tax_1_rate)       AS output_tax_1_rate
+            COALESCE(i.output_tax_1_rate, w.output_tax_1_rate)       AS output_tax_1_rate,
+            CASE WHEN i.product_id IS NULL THEN w.price_with_vat ELSE i.price_with_vat END AS price_with_vat
      FROM core.product_master m
      LEFT JOIN core.product_inventory i
        ON i.company_id = m.company_id AND i.product_id = m.product_id AND i.branch_id = $2
      LEFT JOIN LATERAL (
-       SELECT s.unit_price, s.minimum_retail_price, s.maximum_retail_price, s.output_tax_1_rate
+       SELECT s.unit_price, s.minimum_retail_price, s.maximum_retail_price, s.output_tax_1_rate, s.price_with_vat
        FROM core.product_inventory s
        JOIN core.branch_master b ON b.company_id = s.company_id AND b.branch_id = s.branch_id
        WHERE i.product_id IS NULL

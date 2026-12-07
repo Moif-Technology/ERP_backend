@@ -5,7 +5,7 @@ import * as groupRepo from '../../backoffice/repositories/group.repository.js';
 import * as subGroupRepo from '../../backoffice/repositories/subGroup.repository.js';
 import { findBarcodeConflict, setMasterBarcode } from '../../backoffice/repositories/product.repository.js';
 import { assertBarcodesUnique } from '../../backoffice/services/product.service.js';
-import { getCompanyDecimals, roundTo, STORAGE_DECIMALS } from '../../utils/money.js';
+import { getCompanyDecimals, roundTo } from '../../utils/money.js';
 import { getModuleParameters } from '../../core/services/systemParameter.service.js';
 import { resolveGvTaxRate } from '../../backoffice/repositories/appParameter.repository.js';
 
@@ -77,13 +77,13 @@ export function newProductPricing(ctx, row) {
   const averageCost = optNum(row, 'average_cost', 'averageCost') ?? 0;
   const priceExcl = optNum(row, 'price_excl_vat', 'unit_price', 'unitPrice', 'price');
   const priceIncl = optNum(row, 'price_incl_vat', 'priceInclVat', 'selling_price');
-  let unitPrice = priceExcl == null ? 0 : roundTo(priceExcl, STORAGE_DECIMALS);
+  let unitPrice = priceExcl == null ? 0 : roundTo(priceExcl, dp);
   let priceWithVat = 0; // 0 → DB trigger derives it from unit_price + output VAT
   if (priceIncl != null) {
     priceWithVat = roundTo(priceIncl, dp);
     if (priceExcl == null) {
-      // Net keeps 4 decimals so it multiplies back to exactly the shelf price.
-      unitPrice = roundTo(priceWithVat / (1 + vatOut / 100), STORAGE_DECIMALS);
+      // Net rounds to company decimals; price_with_vat keeps the exact shelf price.
+      unitPrice = roundTo(priceWithVat / (1 + vatOut / 100), dp);
     } else if (Math.abs(roundTo(priceExcl * (1 + vatOut / 100), dp) - priceWithVat) > 10 ** -dp) {
       throw new Error(`price_excl_vat ${priceExcl} and price_incl_vat ${priceIncl} disagree at VAT ${vatOut}%`);
     }
@@ -121,12 +121,12 @@ async function updateExistingProduct(client, ctx, row) {
   const { dp } = ctx;
   const rate = vatPct ?? num(product.output_tax_1_rate);
   const currentExcl = num(product.unit_price);
-  let unitPrice = priceExcl == null ? null : roundTo(priceExcl, STORAGE_DECIMALS);
+  let unitPrice = priceExcl == null ? null : roundTo(priceExcl, dp);
   let priceWithVat = null; // null → DB trigger re-derives it from unit_price + VAT
   if (priceIncl != null) {
     priceWithVat = roundTo(priceIncl, dp);
-    // Net keeps 4 decimals so it multiplies back to exactly the shelf price.
-    const fromIncl = roundTo(priceWithVat / (1 + rate / 100), STORAGE_DECIMALS);
+    // Net rounds to company decimals; price_with_vat keeps the exact shelf price.
+    const fromIncl = roundTo(priceWithVat / (1 + rate / 100), dp);
     const consistent = priceExcl != null && Math.abs(roundTo(priceExcl * (1 + rate / 100), dp) - priceWithVat) <= 10 ** -dp;
     if (priceExcl == null || (!consistent && Math.abs(priceExcl - currentExcl) < 0.00005)) unitPrice = fromIncl;
     else if (!consistent) throw new Error(`price_excl_vat ${priceExcl} and price_incl_vat ${priceIncl} disagree at VAT ${rate}%`);

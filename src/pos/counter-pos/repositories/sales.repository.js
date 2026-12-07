@@ -811,6 +811,66 @@ export async function lockPostedBillForVoid(client, companyId, stationId, salesI
   return rows[0] ?? null;
 }
 
+/** Bill row for an ERP edit of a till bill (any station; the caller checks it is still open). */
+export async function lockBillForPaymentChange(client, companyId, salesId) {
+  const { rows } = await client.query(
+    `SELECT sales_id, branch_id, counter_no, staff_id, bill_date, payment_mode, transaction_type,
+            entry_source, amount, subtotal_amount, taxable_amount,
+            cash_amount, credit_card_amount, credit_amount,
+            outstanding_balance, customer_id, post_status, hold_status, counter_close_status
+       FROM ops.sales_master
+      WHERE company_id = $1 AND sales_id = $2
+      FOR UPDATE`,
+    [companyId, salesId],
+  );
+  return rows[0] ?? null;
+}
+
+/** Header totals after a bill discount change in the ERP. */
+export async function updateBillTotals(client, p) {
+  await client.query(
+    `UPDATE ops.sales_master
+        SET subtotal_amount = $3, discount_amount = $4, taxable_amount = $5,
+            tax_1_amount = $6, round_off_adjustment = $7, amount = $8
+      WHERE company_id = $1 AND sales_id = $2`,
+    [p.companyId, p.salesId, p.subTotal, p.discount, p.taxable, p.tax, p.roundOff, p.net],
+  );
+}
+
+export async function updateBillPayment(client, p) {
+  await client.query(
+    `UPDATE ops.sales_master
+        SET payment_mode = $3, cash_amount = $4, credit_card_amount = $5, credit_amount = $6,
+            outstanding_balance = $7, paid_amount = $8, balance_paid = $8 - amount,
+            customer_id = $9, modified_by = $10, modified_at = NOW()
+      WHERE company_id = $1 AND sales_id = $2`,
+    [p.companyId, p.salesId, p.paymentMode, p.cashAmount, p.cardAmount, p.creditAmount,
+      p.outstanding, p.paidAmount, p.customerId, p.modifiedBy],
+  );
+}
+
+/**
+ * A credit bill's voucher carries the bill no, and the unique keys count DELETED vouchers too: the
+ * removed one gives its number up (reference_no still shows the bill) so a new one can be posted.
+ */
+export async function releaseDeletedVoucherNo(client, { companyId, branchId, salesId }) {
+  await client.query(
+    `UPDATE accounts.voucher_master
+        SET auto_voucher_no = -voucher_master_id, manual_voucher_no = NULL
+      WHERE company_id = $1 AND branch_id = $2 AND voucher_posted_id = $3
+        AND UPPER(TRIM(COALESCE(creation_mode, ''))) = 'COUNTER-POS' AND record_status = 'DELETED'`,
+    [companyId, branchId, salesId],
+  );
+}
+
+/** Payment rows are rebuilt when a till bill's payment is edited (they carry no stock or accounts). */
+export async function deletePaymentSplits(client, companyId, salesId) {
+  await client.query(
+    'DELETE FROM ops.sales_payment_split WHERE company_id = $1 AND sales_id = $2',
+    [companyId, salesId],
+  );
+}
+
 export async function getBillLinesForVoid(client, companyId, salesId) {
   const { rows } = await client.query(
     `SELECT sales_child_id, product_id, product_code, short_description, group_id,

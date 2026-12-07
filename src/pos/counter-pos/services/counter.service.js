@@ -138,6 +138,8 @@ function mapCashInOutRow(r) {
     category:        r.category ?? 'GENERAL',
     amount:          Number(r.amount),
     remarks:         r.remarks ?? null,
+    // null = amount typed without counting notes (or saved before migration 158)
+    cashDenoms:      Array.isArray(r.cash_denoms) ? r.cash_denoms.map((d) => ({ value: Number(d.value), count: Number(d.count) })) : null,
     createdAt:       r.created_at,
   };
 }
@@ -259,7 +261,16 @@ export async function addCashInOut(authStaff, body) {
     const e = new Error('amount must be a positive number'); e.status = 400; throw e;
   }
 
-  const row = await repo.insertCashInOut(pool, { ...ctx, transactionType, amount: amt, remarks, category });
+  // Notes counted on the till must add up to the amount (same shape/validation as the Z cash count).
+  const cashDenoms = parseCashDenoms(body.cashDenoms);
+  if (cashDenoms) {
+    const notesTotal = Math.round(cashDenoms.reduce((s, d) => s + d.value * d.count, 0) * 1000) / 1000;
+    if (Math.abs(notesTotal - Math.round(amt * 1000) / 1000) > 0.0005) {
+      const e = new Error(`cashDenoms total ${notesTotal} does not match amount ${amt}`); e.status = 400; throw e;
+    }
+  }
+
+  const row = await repo.insertCashInOut(pool, { ...ctx, transactionType, amount: amt, remarks, category, cashDenoms });
   return mapCashInOutRow(row);
 }
 

@@ -11,6 +11,8 @@ import * as stockRepo from '../../../shared/repositories/stock.repository.js';
 import * as productRepo from '../repositories/product.repository.js';
 import * as allocRepo from '../../../shared/repositories/stationAllocation.repository.js';
 import { getCompanyDecimals, moneyRounder } from '../../../utils/money.js';
+import { insertAudit } from '../../../tools/repositories/tools.repository.js';
+import { tillBillTotals } from '../utils/billTotals.js';
 import {
   PM,
   normalizeBillPaymentMode,
@@ -103,7 +105,7 @@ function isSchemaMismatch(err) {
  * stand-in product and must not touch it. NON INVENTORY products are skipped.
  * Negative stock is allowed (migration 119), so a sale never fails for shortage.
  */
-async function moveCartStock(client, { companyId, branchId, stationId, salesId, items, transactionType, createdBy }) {
+async function moveCartStock(client, { companyId, branchId, stationId, salesId, items, transactionType, createdBy, transactionDate }) {
   const direction = transactionType === 'SALES_RETURN' ? 1 : -1;
   const lines = (items ?? [])
     .map((it) => ({ productId: Number(it.productId ?? it.product_id), qty: Math.abs(num(it.qty)), unitPrice: num(it.unitPrice) }))
@@ -145,7 +147,7 @@ async function moveCartStock(client, { companyId, branchId, stationId, salesId, 
         transactionType, transactionId: salesId,
         qty: direction * L.qty,
         unitCost: num(kind?.average_cost), unitPrice: L.unitPrice,
-        createdBy,
+        createdBy, transactionDate,
       });
       await client.query('RELEASE SAVEPOINT counter_stock');
     } catch (err) {
@@ -384,7 +386,7 @@ async function resolveSalesCrLedger(client, companyId, branchId) {
  * unusable ΓÇö e.g. no Sales ledger exists at all).
  */
 async function postCreditSaleVoucher(client, args) {
-  const { companyId, branchId, salesId, customerId, netAmount, staffId } = args;
+  const { companyId, branchId, salesId, customerId, netAmount, staffId, voucherDate } = args;
 
   const custAccountId = await ensureCustomerLedgerForId(client, companyId, branchId, customerId);
   if (!custAccountId) {
@@ -415,7 +417,7 @@ async function postCreditSaleVoucher(client, args) {
     autoVoucherNo: billNo,
     manualVoucherNo: billRef,
     voucherPrefix,
-    voucherDate: new Date(),
+    voucherDate: voucherDate ?? new Date(),
     referenceNo: billRef,
     voucherAmount: netAmount,
     remarks: `Credit Sale ${billRef}`,
@@ -1162,6 +1164,19 @@ function readOfflineMeta(body) {
 }
 
 /**
+ * Bill date picked on the till (top bar Date); null = today. Last 365 days, never future.
+ * A till clock slightly ahead of the server is pulled back to now.
+ */
+export function readBillDate(raw, now = Date.now()) {
+  if (raw == null || raw === '') return null;
+  const t = new Date(raw).getTime();
+  if (!Number.isFinite(t) || t > now + 86400000 || t < now - 366 * 86400000) {
+    const e = new Error('Bill date must be within the last 365 days and not in the future'); e.status = 400; throw e;
+  }
+  return new Date(Math.min(t, now));
+}
+
+/**
  * Save a POS bill inside a single DB transaction.
  * body = {
  *   cartItems: [{ productId, productCode, description, qty, unitPrice, vatPer, vatAmt, lineTotal, discount }],
@@ -1178,6 +1193,7 @@ export async function saveBill(authStaff, body) {
   let   staffId   = Number(authStaff.staff_id);
   const counterNo = Number(body.counterNo ?? 1);
 
+  const pickedDate = readBillDate(body.billDate);
   const offline = readOfflineMeta(body);
   const trackOffline = offline != null && await hasOfflineSyncColumns();
   // Offline bill synced later (maybe under another cashier's login): keep the cashier who made it.
@@ -1250,7 +1266,7 @@ export async function saveBill(authStaff, body) {
       }
     }
 
-    const now = offline?.billDate ?? new Date();
+    const now = pickedDate ?? offline?.billDate ?? new Date();
 
     // Inside the company lock, so two tills can't refund the same bill at once.
     const returnOfSalesId = await checkReturnAgainstBill(client, {
@@ -1304,7 +1320,7 @@ export async function saveBill(authStaff, body) {
       await moveCartStock(client, {
         companyId, branchId, stationId, salesId, items,
         transactionType: transactionType === 'RETURN' ? 'SALES_RETURN' : 'SALES',
-        createdBy: String(staffId),
+        createdBy: String(staffId), transactionDate: pickedDate,
       });
 
       // Card split of a mixed sale+return cart would carry the combined net — skip it there.
@@ -1410,6 +1426,7 @@ export async function saveBill(authStaff, body) {
           customerId: Number(customerId),
           netAmount: creditOs,
           staffId,
+          voucherDate: pickedDate,
         });
         await client.query('RELEASE SAVEPOINT credit_voucher');
       } catch (vErr) {
@@ -1602,6 +1619,151 @@ async function cancelCreditSaleVouchers(client, { companyId, branchId, salesId }
   } catch (err) {
     await client.query('ROLLBACK TO SAVEPOINT void_voucher').catch(() => {});
     if (!isSchemaMismatch(err)) throw err;
+  }
+}
+
+/** Cash / card / credit share of a bill for a payment mode (same split as saveBill). */
+function paymentShares(mode, net, splits) {
+  if (mode === PM.CASH) return { cash: net, card: 0, credit: 0 };
+  if (mode === PM.CREDITCARD) return { cash: 0, card: net, credit: 0 };
+  if (mode === PM.CREDIT) return { cash: 0, card: 0, credit: net };
+  const sum = (m) => splits.filter((s) => m.includes(s.payMode)).reduce((a, s) => a + num(s.amount), 0);
+  return { cash: sum(['CASH']), card: sum([PM.CREDITCARD, 'ONLINE']), credit: 0 };
+}
+
+/** Why a till bill cannot be edited from the ERP (null = it can). Counter must still be open. */
+export function tillBillEditBlock(bill) {
+  if (!bill) return 'Bill not found';
+  if (up(bill.entry_source) !== 'COUNTER-POS') return 'Not a counter bill';
+  if (up(bill.post_status) === 'CANCELLED') return 'This bill is cancelled';
+  if (up(bill.post_status) !== 'POSTED' || ['HOLD', 'DELIVERY'].includes(up(bill.hold_status))) return 'This bill is not completed';
+  if (up(bill.transaction_type) === 'RETURN') return 'Return bills cannot be edited';
+  const closeStatus = String(bill.counter_close_status ?? '').trim();
+  if (closeStatus && up(closeStatus) !== 'PENDING') {
+    return 'This counter is already closed (Z done) — the bill can no longer be changed';
+  }
+  return null;
+}
+
+/** Recalculated header when the ERP edit changes the bill discount; null = discount unchanged. */
+async function newTotalsForDiscount(client, { companyId, bill, body, money }) {
+  if (body?.billDiscount == null) return null;
+  const raw = Number(body.billDiscount);
+  if (body.billDiscount === '' || !Number.isFinite(raw) || raw < 0) throw voidError('Invalid discount');
+  const billDiscount = money(raw);
+  const oldBillDiscount = money(num(bill.subtotal_amount) - num(bill.taxable_amount));
+  if (billDiscount === oldBillDiscount) return null;
+
+  const sid = Number(bill.sales_id);
+  if ((await repo.getReturnedQtyForSale(client, companyId, sid)).length) {
+    throw voidError('Items of this bill were already returned — the discount can no longer be changed', 409);
+  }
+  const lines = await repo.getBillLinesForVoid(client, companyId, sid);
+  const totals = tillBillTotals(lines, billDiscount, {
+    dp: await getCompanyDecimals(client, companyId),
+    autoRoundOff: await appParameterRepo.resolveAutoRoundOff(client, companyId, Number(bill.branch_id)) === 1,
+  });
+  if (!(totals.taxable > 0)) throw voidError('Discount must be less than the bill total — cancel the bill at the counter instead');
+  if (!(Math.abs(Number(body.netAmount) - totals.net) <= 0.005)) {
+    throw voidError(`The new total is ${totals.net}, not what the screen showed — reopen the bill and try again`, 409);
+  }
+  return { ...totals, billDiscount, oldBillDiscount };
+}
+
+/**
+ * PATCH /api/sales/:salesId/till-payment (ERP, after Unpost) — save the edited payment / card ref /
+ * customer of a till bill while its counter is still open, so X / Z pick up the corrected cash / card /
+ * credit. Rewrites the bill's amounts + payment rows and swaps the credit-sale voucher. The bill stays
+ * POSTED (X / Z count only posted bills); lines and stock are untouched.
+ * body = { paymentMode, cardRefNo?, paymentSplits?: [{ payMode, amount, refNo }], customerId?,
+ *          billDiscount?, netAmount? } — billDiscount is before VAT and excludes line discounts;
+ * omitted = keep. netAmount is the total the user saw, so a stale screen cannot save a wrong one.
+ */
+export async function changeBillPayment(authStaff, salesId, body) {
+  const companyId = Number(authStaff.company_id);
+  const sid = Math.trunc(Number(salesId));
+  if (!(sid > 0)) throw voidError('Invalid salesId');
+  const mode = normalizeBillPaymentMode(body?.paymentMode);
+  if (!body?.paymentMode || mode === 'PENDING') throw voidError('Choose a payment mode');
+  const by = String(authStaff.staff_name || authStaff.staff_id || '').slice(0, 50) || null;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Returns against this bill are saved under this lock, so none can slip in during a discount change.
+    if (body?.billDiscount != null) await client.query('SELECT pg_advisory_xact_lock($1)', [companyId]);
+    const bill = await repo.lockBillForPaymentChange(client, companyId, sid);
+    const block = tillBillEditBlock(bill);
+    if (block) throw voidError(block, bill ? 409 : 404);
+    // Same branch rule as the other ERP sale edits (PUT /sales, local-bill-no).
+    const branchId = Number(body?.branchId);
+    if (!(branchId > 0) || branchId !== Number(bill.branch_id)) throw voidError('Sale belongs to a different branch');
+
+    const money = await moneyRounder(client, companyId);
+    const oldNet = money(num(bill.amount));
+    const totals = await newTotalsForDiscount(client, { companyId, bill, body, money });
+    const net = totals ? totals.net : oldNet;
+    const oldMode = normalizeBillPaymentMode(bill.payment_mode);
+    const oldCredit = oldMode === PM.CREDIT ? oldNet : num(bill.credit_amount);
+    const oldCustomer = bill.customer_id != null ? Number(bill.customer_id) : null;
+    const customerId = body?.customerId != null && body.customerId !== '' ? Number(body.customerId) : null;
+    if (customerId != null) {
+      const { rowCount } = await client.query(
+        'SELECT 1 FROM biz.customer_master WHERE company_id = $1 AND customer_id = $2',
+        [companyId, customerId],
+      );
+      if (!rowCount) throw voidError('Invalid customer');
+    }
+    // A receipt already settled part of the credit: changing it would orphan that receipt.
+    if (oldCredit > 0.005 && num(bill.outstanding_balance) < oldCredit - 0.005
+      && (mode !== oldMode || customerId !== oldCustomer || totals)) {
+      throw voidError('The customer already paid part of this credit bill — reverse that receipt first', 409);
+    }
+
+    const splits = buildPaymentSplits(body, mode, net);
+    const share = paymentShares(mode, net, splits);
+    if (share.credit > 0 && !(customerId > 0)) throw voidError('Credit needs a customer — select the customer first');
+
+    // Totals first: updateBillPayment works out balance_paid from the stored amount.
+    if (totals) {
+      await repo.updateBillTotals(client, { companyId, salesId: sid, ...totals });
+      await insertAudit(client, {
+        companyId, branchId, actor: by, action: 'BILL_DISCOUNT', entityType: 'COUNTER_BILL', entityId: String(sid),
+        summary: `Bill ${sid}: discount ${totals.oldBillDiscount} -> ${totals.billDiscount}, net ${oldNet} -> ${net}`,
+        metadata: { oldBillDiscount: totals.oldBillDiscount, billDiscount: totals.billDiscount, oldNet, net },
+      });
+    }
+    await repo.updateBillPayment(client, {
+      companyId, salesId: sid, paymentMode: mode,
+      cashAmount: money(share.cash), cardAmount: money(share.card), creditAmount: money(share.credit),
+      outstanding: money(share.credit), paidAmount: mode === PM.CREDIT ? 0 : net,
+      customerId, modifiedBy: by,
+    });
+    await repo.deletePaymentSplits(client, companyId, sid);
+    if (splits.length) {
+      await repo.insertPaymentSplits(client, {
+        companyId, salesId: sid, branchId: Number(bill.branch_id), counterNo: Number(bill.counter_no),
+        staffId: bill.staff_id != null ? Number(bill.staff_id) : null, billDate: bill.bill_date, splits,
+      });
+    }
+
+    if (oldCredit > 0.005) await cancelCreditSaleVouchers(client, { companyId, branchId, salesId: sid });
+    if (share.credit > 0.005) {
+      await repo.releaseDeletedVoucherNo(client, { companyId, branchId, salesId: sid });
+      const vId = await postCreditSaleVoucher(client, {
+        companyId, branchId, salesId: sid, customerId, netAmount: money(share.credit), staffId: bill.staff_id,
+        voucherDate: bill.bill_date,
+      });
+      if (!vId) throw voidError('Could not post the credit to the customer account — check the customer ledger and Sales ledger setup');
+    }
+
+    await client.query('COMMIT');
+    return { salesId: sid, paymentMode: mode, oldPaymentMode: oldMode, message: `Bill ${sid} saved` };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
   }
 }
 

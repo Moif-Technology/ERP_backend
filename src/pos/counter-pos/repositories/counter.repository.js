@@ -447,18 +447,23 @@ export async function hasPendingOpeningFloat(pool, { companyId, stationId, count
   }
 }
 
-/** Run a cash_in_out SELECT with the category column; retry without it before migration 137. */
-async function queryCashInOut(pool, sqlWithCategory, params) {
-  try {
-    const { rows } = await pool.query(sqlWithCategory, params);
-    return rows;
-  } catch (e) {
-    if (e.code !== '42703') throw e;
-    const { rows } = await pool.query(
-      sqlWithCategory.replace(/,\s*(cio\.)?category/g, ''),
-      params,
-    );
-    return rows;
+/**
+ * Run a cash_in_out SELECT with the category + cash_denoms columns; on a missing column retry
+ * without cash_denoms (before migration 158), then without category too (before 137).
+ */
+async function queryCashInOut(pool, sql, params) {
+  const variants = [
+    sql,
+    sql.replace(/,\s*(cio\.)?cash_denoms/g, ''),
+    sql.replace(/,\s*(cio\.)?(cash_denoms|category)/g, ''),
+  ];
+  for (let i = 0; ; i++) {
+    try {
+      const { rows } = await pool.query(variants[i], params);
+      return rows;
+    } catch (e) {
+      if (e.code !== '42703' || i === variants.length - 1) throw e;
+    }
   }
 }
 
@@ -755,8 +760,25 @@ export async function markCashInOutAsClosed(client, { companyId, stationId, coun
 }
 
 /** Insert a cash in or cash out entry */
-export async function insertCashInOut(pool, { companyId, branchId, stationId, counterNo, staffId, transactionType, amount, remarks, category = 'GENERAL' }) {
+export async function insertCashInOut(pool, { companyId, branchId, stationId, counterNo, staffId, transactionType, amount, remarks, category = 'GENERAL', cashDenoms = null }) {
   const base = [companyId, branchId, stationId ?? branchId, counterNo, staffId, transactionType, amount, remarks ?? null];
+  if (cashDenoms) {
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO ops.cash_in_out (
+           company_id, branch_id, station_id, counter_no, staff_id,
+           transaction_type, amount, remarks, category, cash_denoms
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
+         RETURNING id, transaction_type, amount, remarks, category, cash_denoms, created_at`,
+        [...base, category, JSON.stringify(cashDenoms)],
+      );
+      return rows[0];
+    } catch (e) {
+      if (e.code !== '42703') throw e;
+      // Counts still survive as text in remarks.
+      console.warn('[cash-in-out] cash_denoms column missing — run migration 158; note counts not saved');
+    }
+  }
   try {
     const { rows } = await pool.query(
       `INSERT INTO ops.cash_in_out (
@@ -790,7 +812,7 @@ export async function getCashInOutByCloseId(pool, { companyId, closeId }) {
   try {
     return await queryCashInOut(
       pool,
-      `SELECT id, transaction_type, amount, remarks, created_at, category
+      `SELECT id, transaction_type, amount, remarks, created_at, category, cash_denoms
        FROM ops.cash_in_out
        WHERE company_id = $1 AND counter_close_id = $2
        ORDER BY created_at`,
@@ -812,7 +834,7 @@ export async function getCashInOutList(pool, { companyId, stationId, counterNo, 
   }
   return queryCashInOut(
     pool,
-    `SELECT id, transaction_type, amount, remarks, created_at, category
+    `SELECT id, transaction_type, amount, remarks, created_at, category, cash_denoms
      FROM ops.cash_in_out
      WHERE company_id  = $1
        AND station_id  = $2

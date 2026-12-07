@@ -271,10 +271,10 @@ export async function createProduct(pool, body, authStaff) {
   const packQtyMaster = parseMoney4(body.packQty, 1);
   const packQtyInv = parseMoney4(body.supplierPackQty ?? body.packQty, packQtyMaster);
 
-  // Net price + costs keep 4 decimals so gross → net → gross lands back on the typed shelf
-  // price; everything shown to customers rounds to Company Profile → Decimal Places.
+  // Selling price (excl. VAT) rounds to Company Profile → Decimal Places; price_with_vat keeps the
+  // exact shelf price and the tills sell from it. Costs keep 4 decimals.
   const dp = await getCompanyDecimals(pool, companyId);
-  const unitPrice = parseMoney(body.unitPrice, 0, STORAGE_DECIMALS);
+  const unitPrice = parseMoney(body.unitPrice, 0, dp);
   const minUnitPrice = parseMoney(body.minUnitPrice, 0, dp);
   const averageCost = parseMoney(body.averageCost, 0, STORAGE_DECIMALS);
   const lastPurchCost = parseMoney(body.lastPurchCost, 0, STORAGE_DECIMALS);
@@ -667,7 +667,7 @@ export async function updateProduct(pool, productId, body, authStaff) {
   const packQtyInv     = parseMoney4(body.supplierPackQty ?? body.packQty, packQtyMaster);
   // Same precision rules as createProduct.
   const dp = await getCompanyDecimals(pool, companyId);
-  const unitPrice      = parseMoney(body.unitPrice, 0, STORAGE_DECIMALS);
+  const unitPrice      = parseMoney(body.unitPrice, 0, dp);
   const minUnitPrice   = parseMoney(body.minUnitPrice, 0, dp);
   const averageCost    = parseMoney(body.averageCost, 0, STORAGE_DECIMALS);
   const lastPurchCost  = parseMoney(body.lastPurchCost, 0, STORAGE_DECIMALS);

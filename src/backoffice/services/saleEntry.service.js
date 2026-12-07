@@ -21,6 +21,7 @@ import * as deliveryOrderRepo from '../repositories/deliveryOrder.repository.js'
 import { nextDocNo } from '../../shared/services/docSequence.service.js';
 import * as productRepo from '../repositories/product.repository.js';
 import * as customerRepo from '../repositories/customer.repository.js';
+import * as appParameterRepo from '../repositories/appParameter.repository.js';
 import { auditStaffId } from '../../pos/restaurant-pos/lib/staffAudit.js';
 
 function staffIdForStockLog(authStaff) {
@@ -30,6 +31,7 @@ function staffIdForStockLog(authStaff) {
 import { computePurchaseAmounts, resolveHeaderDiscountFromBody } from '../lib/purchaseAmounts.js';
 import { ensureCustomerLedgerForId } from './partyLedger.service.js';
 import { getCompanyDecimals, roundTo } from '../../utils/money.js';
+import { tillBillEditBlock } from '../../pos/counter-pos/services/sales.service.js';
 
 function round2(n) {
   return Math.round(Number(n) * 100) / 100;
@@ -113,6 +115,7 @@ function mapSaleRowToApi(row) {
     invoiceNo: row.invoice_no ?? null,
     entrySource: row.entry_source ?? 'ERP',
     offlineBillNo: row.offline_bill_no ?? null,
+    localBillNo: row.local_bill_no ?? null,
     billDate: row.bill_date,
     billTime: row.bill_time,
     paymentMode: row.payment_mode,
@@ -193,6 +196,9 @@ export async function getSale(pool, authStaff, salesId, branchId) {
   const dbPostStatus = String(row.post_status || '').trim().toUpperCase();
   const salesPosted = Boolean(accountsSummary?.salesPosted) || dbPostStatus === 'POSTED';
   const receiptPosted = Boolean(accountsSummary?.receiptPosted);
+  const pay = await saleEntryRepo.getSalePayment(pool, companyId, sid);
+  const closeStatus = String(pay?.counter_close_status ?? '').trim();
+  const isTillBill = String(row.entry_source || '').toUpperCase() === 'COUNTER-POS';
 
   return {
     salesId: Number(row.sales_id),
@@ -211,9 +217,39 @@ export async function getSale(pool, authStaff, salesId, branchId) {
     roundOffAdj: row.round_off_adjustment != null ? String(row.round_off_adjustment) : '0',
     amount: row.amount != null ? String(row.amount) : '0',
     remarks: row.remarks || '',
+    localBillNo: row.local_bill_no || '',
+    entrySource: String(row.entry_source || 'ERP').toUpperCase(),
+    transactionType: row.transaction_type || '',
+    isReturn: /RETURN/i.test(String(row.transaction_type || '')),
+    isCancelled: dbPostStatus === 'CANCELLED',
+    offlineBillNo: row.offline_bill_no || '',
+    voidReason: String(row.void_reason || '').trim(),
+    voidBy: String(row.void_by_name || '').trim(),
+    voidAt: row.void_at || null,
+    // Real payment of the saved bill. Split rows carry the card approval / ref no typed at the till.
+    paymentSplits: (pay?.splits || []).map((s) => ({ payMode: s.payMode, amount: Number(s.amount) || 0, refNo: s.refNo || '' })),
+    cashAmount: Number(pay?.cash_amount) || 0,
+    cardAmount: Number(pay?.credit_card_amount) || 0,
+    creditAmount: Number(pay?.credit_amount) || 0,
+    paidAmount: pay?.paid_amount != null ? String(pay.paid_amount) : '',
+    balanceAmount: pay?.balance_paid != null ? String(pay.balance_paid) : '',
+    creditCardNo: pay?.credit_card_no || '',
+    cashierName: pay?.cashier_name || '',
+    enteredByName: pay?.entered_by_name || '',
+    stationName: pay?.station_name || pay?.branch_name || '',
+    receiptNo: accountsSummary?.receiptVoucher?.voucherNo || '',
+    receiptLedgerId: pay?.receipt_ledger_id ? String(pay.receipt_ledger_id) : '',
+    isTillBill,
+    // Till header discount = line discounts + bill discount; the ERP edits only the bill part.
+    billDiscount: isTillBill
+      ? roundTo(Number(row.subtotal_amount) - Number(pay?.taxable_amount), await getCompanyDecimals(pool, companyId))
+      : null,
+    autoRoundOff: isTillBill && (await appParameterRepo.resolveAutoRoundOff(pool, companyId, bid)) === 1,
+    counterClosed: Boolean(closeStatus) && closeStatus.toUpperCase() !== 'PENDING',
     salesPosted,
     receiptPosted,
-    canUnpost: salesPosted && !receiptPosted,
+    // Till bill: Unpost = edit payment / card ref / customer while its counter is still open.
+    canUnpost: isTillBill ? !tillBillEditBlock({ ...row, ...pay }) : salesPosted && !receiptPosted,
     outstandingBalance: accountsSummary?.outstandingBalance ?? null,
     accountsPosted: Boolean(accountsSummary?.accountsPosted),
     lines: (row.lines || []).map((l) => ({
@@ -984,6 +1020,10 @@ export async function createSale(pool, body, authStaff, { salesChannel = 'ERP' }
       [invoiceNo, companyId, salesId],
     );
 
+    if (body.billing && 'localBillNo' in body.billing) {
+      await saleEntryRepo.updateSaleLocalBillNo(client, companyId, branchId, salesId, str(body.billing.localBillNo, 40), auditBy);
+    }
+
     // ───── STEP 3b: ERP header fields ─────
     try {
       await saleEntryRepo.updateSalesMasterErpFields(client, companyId, salesId, {
@@ -1442,6 +1482,10 @@ export async function updateSale(pool, body, authStaff, salesIdParam) {
       modifiedBy: auditBy,
     });
 
+    if (body.billing && 'localBillNo' in body.billing) {
+      await saleEntryRepo.updateSaleLocalBillNo(client, companyId, branchId, salesId, str(body.billing.localBillNo, 40), auditBy);
+    }
+
     try {
       await saleEntryRepo.updateSalesMasterErpFields(client, companyId, salesId, {
         quotationId: prep.quotationIdOpt,
@@ -1526,6 +1570,73 @@ export async function updateSale(pool, body, authStaff, salesIdParam) {
       outstandingBalance: roundTo(prep.netClient, prep.dp).toFixed(prep.dp),
       updated: true,
       message: 'Sale updated.',
+    };
+  });
+}
+
+/** Only the Local Bill No (manual bill written while the till was down) — allowed even after post. */
+export async function updateSaleLocalBillNo(pool, body, authStaff, salesIdParam) {
+  const companyId = Number(authStaff.company_id);
+  const salesId = Math.trunc(Number(salesIdParam));
+  const branchId = parseBranchId(body.branchId) ?? parseBranchId(authStaff.branch_id);
+  if (!Number.isFinite(salesId) || salesId < 1 || branchId == null) {
+    const err = new Error('salesId and branchId are required');
+    err.status = 400;
+    throw err;
+  }
+  const localBillNo = str(body.localBillNo, 40);
+  // customerId: omitted = keep, null/'' = remove customer, number = set customer.
+  const wantCustomer = body.customerId !== undefined;
+  const clearCustomer = wantCustomer && (body.customerId === null || body.customerId === '');
+  const newCustomerId = wantCustomer && !clearCustomer ? nullableLong(body.customerId) : null;
+  if (wantCustomer && !clearCustomer && newCustomerId == null) {
+    const err = new Error('Invalid customer');
+    err.status = 400;
+    throw err;
+  }
+  const auditBy = auditStaffId(authStaff);
+  return withTransaction(async (client) => {
+    const oldCustomerId = await saleEntryRepo.getSaleCustomerId(client, companyId, branchId, salesId);
+    if (oldCustomerId === undefined) {
+      const err = new Error('Sale not found');
+      err.status = 404;
+      throw err;
+    }
+    await saleEntryRepo.updateSaleLocalBillNo(client, companyId, branchId, salesId, localBillNo, auditBy);
+    const customerChanged = wantCustomer && newCustomerId !== oldCustomerId;
+    if (customerChanged && clearCustomer) {
+      // Removing is only safe when the bill's accounts never touched the customer's ledger.
+      const lines = await saleEntryRepo.countSaleVoucherCustomerLines(client, companyId, branchId, salesId, oldCustomerId);
+      if (lines > 0) {
+        const err = new Error("This bill is posted to the customer's account. Choose another customer instead of removing it.");
+        err.status = 409;
+        throw err;
+      }
+      await saleEntryRepo.updateSaleCustomerId(client, companyId, branchId, salesId, null, auditBy);
+    } else if (customerChanged) {
+      const { rowCount } = await client.query(
+        'SELECT 1 FROM biz.customer_master WHERE company_id = $1 AND customer_id = $2',
+        [companyId, newCustomerId],
+      );
+      if (!rowCount) {
+        const err = new Error('Invalid customer');
+        err.status = 400;
+        throw err;
+      }
+      // Posted bill: amounts stay, only the party changes — move its voucher lines with it.
+      await saleEntryRepo.updateSaleCustomerId(client, companyId, branchId, salesId, newCustomerId, auditBy);
+      if (oldCustomerId != null) {
+        const newLedgerId = await resolveCustomerLedgerId(client, companyId, branchId, newCustomerId);
+        if (newLedgerId != null) {
+          await saleEntryRepo.moveSaleVoucherCustomerLines(client, companyId, branchId, salesId, oldCustomerId, newLedgerId);
+        }
+      }
+    }
+    return {
+      ok: true,
+      localBillNo: localBillNo || '',
+      customerId: wantCustomer ? newCustomerId : oldCustomerId,
+      message: customerChanged ? 'Sale updated.' : 'Local bill no saved.',
     };
   });
 }
@@ -2181,6 +2292,18 @@ export async function unpostSale(pool, authStaff, salesIdParam, query) {
     const err = new Error('Sale not found');
     err.status = 404;
     throw err;
+  }
+
+  // Till bill: unlocks payment / card ref / customer for editing while its counter is open. It stays
+  // POSTED in the database (X / Z count only posted bills); Save goes to /till-payment.
+  if (String(master.entry_source || '').toUpperCase() === 'COUNTER-POS') {
+    const block = tillBillEditBlock({ ...master, ...(await saleEntryRepo.getSalePayment(pool, companyId, salesId)) });
+    if (block) {
+      const err = new Error(block);
+      err.status = 409;
+      throw err;
+    }
+    return { salesId, branchId, billNo: master.bill_no != null ? String(master.bill_no) : String(salesId), tillBill: true, unposted: true };
   }
 
   const { salesVoucher, receiptVoucher } = await findSaleVouchers(pool, companyId, branchId, salesId);

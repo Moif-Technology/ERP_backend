@@ -152,9 +152,79 @@ export async function updateSalesMasterErpFields(client, companyId, salesId, fie
   );
 }
 
+/**
+ * Manual (paper) bill no given while the till was down, bill entered online later (migration 154).
+ * Kept apart from offline_bill_no so the OFFLINE badge stays for real offline bills. Allowed on posted bills:
+ * it touches no amounts or vouchers. Returns false when the sale is not in this branch.
+ */
+export async function updateSaleLocalBillNo(db, companyId, branchId, salesId, localBillNo, modifiedBy) {
+  const { rowCount } = await db.query(
+    `UPDATE ops.sales_master
+     SET local_bill_no = $4, modified_by = $5, modified_at = NOW()
+     WHERE company_id = $1 AND branch_id = $2 AND sales_id = $3`,
+    [companyId, branchId, salesId, localBillNo, modifiedBy],
+  );
+  return rowCount > 0;
+}
+
+export async function getSaleCustomerId(db, companyId, branchId, salesId) {
+  const { rows } = await db.query(
+    `SELECT customer_id FROM ops.sales_master
+     WHERE company_id = $1 AND branch_id = $2 AND sales_id = $3`,
+    [companyId, branchId, salesId],
+  );
+  if (!rows.length) return undefined;
+  return rows[0].customer_id != null ? Number(rows[0].customer_id) : null;
+}
+
+export async function updateSaleCustomerId(db, companyId, branchId, salesId, customerId, modifiedBy) {
+  await db.query(
+    `UPDATE ops.sales_master
+     SET customer_id = $4, modified_by = $5, modified_at = NOW()
+     WHERE company_id = $1 AND branch_id = $2 AND sales_id = $3`,
+    [companyId, branchId, salesId, customerId, modifiedBy],
+  );
+}
+
+/**
+ * Moves this bill's sale + receipt voucher lines from the old customer's receivable ledger
+ * (account_no = customer_code) to the new ledger, so outstanding follows the bill.
+ */
+const SALE_CUSTOMER_LINES_WHERE = `
+     vm.company_id = $1 AND vm.branch_id = $2 AND vm.voucher_posted_id = $3
+       AND UPPER(TRIM(COALESCE(vm.creation_mode, ''))) IN ('INVENTORYACCOUNTS', 'COUNTER-POS', 'SALON-POS')
+       AND vd.company_id = vm.company_id AND vd.voucher_master_id = vm.voucher_master_id
+       AND ah.company_id = vd.company_id AND ah.account_id = vd.account_id
+       AND cm.company_id = vd.company_id AND cm.customer_id = $4
+       AND ah.account_no = cm.customer_code`;
+
+export async function moveSaleVoucherCustomerLines(db, companyId, branchId, salesId, oldCustomerId, newLedgerId) {
+  const { rowCount } = await db.query(
+    `UPDATE accounts.voucher_detail vd
+     SET account_id = $5
+     FROM accounts.voucher_master vm, accounts.account_head_master ah, biz.customer_master cm
+     WHERE ${SALE_CUSTOMER_LINES_WHERE}`,
+    [companyId, branchId, salesId, oldCustomerId, newLedgerId],
+  );
+  return rowCount;
+}
+
+/** How many of this bill's voucher lines sit on the customer's receivable ledger. */
+export async function countSaleVoucherCustomerLines(db, companyId, branchId, salesId, customerId) {
+  const { rows } = await db.query(
+    `SELECT COUNT(*)::int AS n
+     FROM accounts.voucher_detail vd, accounts.voucher_master vm, accounts.account_head_master ah, biz.customer_master cm
+     WHERE ${SALE_CUSTOMER_LINES_WHERE}
+       AND (vd.record_status IS NULL OR TRIM(UPPER(vd.record_status)) = 'ACTIVE')`,
+    [companyId, branchId, salesId, customerId],
+  );
+  return rows[0]?.n ?? 0;
+}
+
 export async function getSaleById(pool, companyId, branchId, salesId) {
   const { rows } = await pool.query(
     `SELECT
+       to_jsonb(sm)->>'local_bill_no' AS local_bill_no,
        sm.sales_id, sm.branch_id, sm.bill_no, sm.invoice_no,
        sm.bill_date, sm.bill_time, sm.counter_no, sm.payment_mode,
        sm.customer_id, cm.customer_name, cm.customer_code,
@@ -162,6 +232,12 @@ export async function getSaleById(pool, companyId, branchId, salesId) {
        COALESCE(sm.tax_1_amount,0)+COALESCE(sm.tax_2_amount,0)+COALESCE(sm.tax_3_amount,0) AS tax_amount,
        sm.round_off_adjustment, sm.amount, sm.remarks,
        sm.quotation_id, sm.delivery_order_id, sm.post_status,
+       -- Status labels on the sale detail screens (Return / Cancelled / Offline / Van)
+       sm.entry_source, sm.transaction_type,
+       to_jsonb(sm)->>'offline_bill_no' AS offline_bill_no,
+       to_jsonb(sm)->>'void_reason' AS void_reason,
+       ((to_jsonb(sm)->>'void_at')::timestamp AT TIME ZONE current_setting('TimeZone')) AS void_at,
+       COALESCE(vst.staff_name, to_jsonb(sm)->>'void_by') AS void_by_name,
        COALESCE(
          json_agg(
            json_build_object(
@@ -192,6 +268,8 @@ export async function getSaleById(pool, companyId, branchId, salesId) {
        ON sc.company_id = sm.company_id AND sc.sales_id = sm.sales_id
      LEFT JOIN core.product_master pm
        ON pm.company_id = sm.company_id AND pm.product_id = sc.product_id
+     LEFT JOIN core.staff_master vst
+       ON vst.company_id = sm.company_id AND vst.staff_id::text = to_jsonb(sm)->>'void_by'
      WHERE sm.company_id = $1 AND sm.branch_id = $2 AND sm.sales_id = $3
      GROUP BY
        sm.sales_id, sm.branch_id, sm.bill_no, sm.invoice_no,
@@ -200,8 +278,53 @@ export async function getSaleById(pool, companyId, branchId, salesId) {
        sm.subtotal_amount, sm.discount_amount,
        sm.tax_1_amount, sm.tax_2_amount, sm.tax_3_amount,
        sm.round_off_adjustment, sm.amount, sm.remarks,
-       sm.quotation_id, sm.delivery_order_id, sm.post_status`,
+       sm.quotation_id, sm.delivery_order_id, sm.post_status,
+       sm.entry_source, sm.transaction_type, vst.staff_name,
+       to_jsonb(sm)->>'local_bill_no', to_jsonb(sm)->>'offline_bill_no',
+       to_jsonb(sm)->>'void_reason', to_jsonb(sm)->>'void_at', to_jsonb(sm)->>'void_by'`,
     [companyId, branchId, salesId],
+  );
+  return rows[0] || null;
+}
+
+/**
+ * Real payment / who / where of a saved bill for the sale detail screen (ERP-typed and till bills).
+ * Card ref = sales_payment_split.ref_no. created_by holds a staff id (till) or a name (ERP / salon).
+ */
+export async function getSalePayment(pool, companyId, salesId) {
+  const { rows } = await pool.query(
+    `SELECT sm.counter_close_status, sm.hold_status, sm.cash_amount, sm.credit_card_amount, sm.credit_amount,
+            sm.paid_amount, sm.balance_paid, sm.credit_card_no, sm.bill_date, sm.bill_time, sm.taxable_amount,
+            to_jsonb(sm)->>'receipt_ledger_id' AS receipt_ledger_id,
+            COALESCE(st.staff_name, sp.staff_name) AS cashier_name,
+            COALESCE(cb.staff_name, NULLIF(TRIM(sm.created_by), '')) AS entered_by_name,
+            COALESCE(stn.station_name, bm.branch_name) AS station_name,
+            bm.branch_name,
+            COALESCE((
+              SELECT json_agg(json_build_object(
+                       'payMode', sps.pay_mode, 'amount', sps.bill_amount, 'refNo', COALESCE(sps.ref_no, ''))
+                     ORDER BY sps.payer_no)
+                FROM ops.sales_payment_split sps
+               WHERE sps.company_id = sm.company_id AND sps.sales_id = sm.sales_id
+                 AND COALESCE(sps.is_cancelled, false) = false
+            ), '[]'::json) AS splits
+       FROM ops.sales_master sm
+       LEFT JOIN core.staff_master st
+         ON st.company_id = sm.company_id AND st.staff_id = sm.staff_id
+       -- Salon bills store the staff row id (PK) in staff_id.
+       LEFT JOIN core.staff_master sp
+         ON sp.company_id = sm.company_id AND sp.id = sm.staff_id AND UPPER(COALESCE(sm.entry_source, '')) = 'SALON-POS'
+       LEFT JOIN core.staff_master cb
+         ON cb.company_id = sm.company_id AND TRIM(sm.created_by) ~ '^[0-9]+$' AND cb.staff_id::text = TRIM(sm.created_by)
+       LEFT JOIN core.branch_master bm
+         ON bm.company_id = sm.company_id AND bm.branch_id = sm.branch_id
+       LEFT JOIN LATERAL (
+         SELECT s.station_name FROM core.station_master s
+          WHERE s.company_id = sm.company_id AND s.station_id = sm.station_id
+          LIMIT 1
+       ) stn ON true
+      WHERE sm.company_id = $1 AND sm.sales_id = $2`,
+    [companyId, salesId],
   );
   return rows[0] || null;
 }
@@ -268,6 +391,7 @@ export async function listSales(pool, companyId, branchId, limit, offset, opts =
             sm.invoice_no,
             sm.entry_source,
             to_jsonb(sm)->>'offline_bill_no' AS offline_bill_no, -- column from migration 138; NULL before it
+            to_jsonb(sm)->>'local_bill_no' AS local_bill_no, -- manual paper bill no (migration 154)
             sm.bill_date,
             sm.bill_time,
             sm.payment_mode,

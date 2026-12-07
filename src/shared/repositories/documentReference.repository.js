@@ -2,11 +2,12 @@
  * core.document_reference_map — multi-document links (legacy MultiReferenceTable).
  */
 
-export async function nextDocumentReferenceId(client, companyId) {
+// PK is document_reference_id alone (not per company), so the next id must be global.
+// ponytail: MAX+1 races under concurrent saves; switch to a sequence if that bites.
+export async function nextDocumentReferenceId(client, _companyId) {
   const { rows } = await client.query(
     `SELECT COALESCE(MAX(document_reference_id), 0) + 1 AS n
-     FROM core.document_reference_map WHERE company_id = $1`,
-    [companyId],
+     FROM core.document_reference_map`,
   );
   return Number(rows[0].n);
 }

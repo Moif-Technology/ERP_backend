@@ -21,12 +21,12 @@ export async function insertProductLogEntry(client, row) {
   ];
   await client.query(
     `INSERT INTO ops.product_log_entry (${cols.join(',')})
-     VALUES ($1,$2,$3,$4,$5,$6,NOW(),$7,$8,$9,$10,NOW(),$11)`,
+     VALUES ($1,$2,$3,$4,$5,$6,COALESCE($12::timestamptz, NOW()),$7,$8,$9,$10,NOW(),$11)`,
     [
       row.companyId, row.branchId, row.productLogId, row.productId,
       row.transactionType, row.transactionId,
       row.qty, row.balanceQty, row.unitCost, row.unitPrice,
-      row.createdBy,
+      row.createdBy, row.transactionDate ?? null,
     ],
   );
 }
@@ -57,6 +57,7 @@ export async function applyStockMovement(client, {
   qty, // signed: negative = outward (sale), positive = inward (purchase)
   unitCost, unitPrice, createdBy,
   requireInventoryRow = false,
+  transactionDate = null, // back-dated bill; null = now
 }) {
   const currentQty = await getStockQty(client, companyId, branchId, productId);
   // 4 decimals matches qty_on_hand / balance_qty. 2 decimals hides a 5 ml
@@ -66,7 +67,7 @@ export async function applyStockMovement(client, {
   await insertProductLogEntry(client, {
     companyId, branchId, productLogId, productId,
     transactionType, transactionId,
-    qty, balanceQty, unitCost, unitPrice, createdBy,
+    qty, balanceQty, unitCost, unitPrice, createdBy, transactionDate,
   });
   const inventoryRows = await adjustQtyOnHand(client, companyId, branchId, productId, qty);
   if (requireInventoryRow && inventoryRows < 1) {

@@ -1,6 +1,6 @@
 import { pool } from '../../config/db.js';
 import * as saleEntryService from '../services/saleEntry.service.js';
-
+import { changeBillPayment } from '../../pos/counter-pos/services/sales.service.js';
 export async function getSaleById(req, res) {
   try {
     const sale = await saleEntryService.getSale(pool, req.authStaff, req.params.salesId, req.query.branchId);
@@ -79,6 +79,27 @@ export async function createSale(req, res) {
     }
     console.error(err);
     return res.status(500).json({ message: 'Could not save sale' });
+  }
+}
+
+export async function updateSaleLocalBillNo(req, res) {
+  try {
+    return res.json(await saleEntryService.updateSaleLocalBillNo(pool, req.body, req.authStaff, req.params.salesId));
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ message: err.message });
+    console.error(err);
+    return res.status(500).json({ message: 'Could not save local bill no' });
+  }
+}
+
+/** Till bill after Unpost: save payment / card ref / customer (counter still open). */
+export async function saveTillBillPayment(req, res) {
+  try {
+    return res.json(await changeBillPayment(req.authStaff, req.params.salesId, req.body));
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ message: err.message });
+    console.error(err);
+    return res.status(500).json({ message: 'Could not save the counter bill' });
   }
 }
 
